@@ -50,6 +50,10 @@ fluid1_name = solara.reactive("Fluid 1")
 fluid2_name = solara.reactive("Fluid 2")
 pref_target = solara.reactive(1)
 require_weight = solara.reactive(True)
+# Opt-in: keep sessions with no recorded volume (control/test runs) so their
+# traces can be explored. Off by default so forgotten volumes in a real
+# experiment are still caught as missing data.
+trace_only = solara.reactive(False)
 
 log_lines = solara.reactive([])
 progress = solara.reactive((0.0, ""))
@@ -68,15 +72,25 @@ FLUID_COLORS = {0: BLUE, 1: "#2a78d6", 2: "#eb6834"}
 _mode_cache = {}
 
 
-def file_mode(path):
-    """Cached core.file_is_two_bottle (True/False/None), keyed on mtime."""
+def _cached(fn, path):
+    """fn(path) cached per (fn, path, mtime); None if the file is unreadable."""
     try:
-        key = (path, os.path.getmtime(path))
+        key = (fn.__name__, path, os.path.getmtime(path))
     except OSError:
         return None
     if key not in _mode_cache:
-        _mode_cache[key] = core.file_is_two_bottle(path)
+        _mode_cache[key] = fn(path)
     return _mode_cache[key]
+
+
+def file_mode(path):
+    """Cached core.file_is_two_bottle (True/False/None)."""
+    return _cached(core.file_is_two_bottle, path)
+
+
+def file_has_volumes(path):
+    """Cached core.file_has_volumes (True/False/None)."""
+    return _cached(core.file_has_volumes, path)
 
 
 def _fluid_names():
@@ -103,7 +117,8 @@ def set_results(res):
     if res is not None:
         tab.set("Summary")
         add_log(f"Loaded {os.path.basename(res.path)}: {res.sessions['session'].nunique()} "
-                f"session(s), {len(res.animal_ids)} animal(s), {len(res.control_ids)} control(s)")
+                f"session(s), {len(res.animal_ids)} animal(s), {len(res.control_ids)} control(s)"
+                + ("" if res.has_volumes else " — no volumes: trace-only results"))
 
 
 def export(paths_fn, what: str):
@@ -127,7 +142,8 @@ def run_analysis_task():
     files = list(selected_files.value)
     add_log(f"Starting analysis of {len(files)} file(s) with {algorithm.value}, "
             f"recording length {recording_hours.value:g} h"
-            + (", 2-bottle choice" if two_bottle.value else ""))
+            + (", 2-bottle choice" if two_bottle.value else "")
+            + (", trace-only (volumes not required)" if trace_only.value else ""))
 
     def _progress(frac, msg):
         progress.set((float(frac), msg))
@@ -139,7 +155,8 @@ def run_analysis_task():
         apply_time_fix=apply_time_fix.value,
         keep_intermediate=keep_intermediate.value,
         two_bottle=two_bottle.value, fluid_names=_fluid_names(),
-        require_weight=require_weight.value,
+        require_weight=require_weight.value and not trace_only.value,
+        require_volume=not trace_only.value,
         log=add_log, progress=_progress, should_stop=_stop_event.is_set,
     )
     if path:
@@ -227,6 +244,7 @@ def FileSelection():
                         selected_files.set(sorted(cur))
                     tf = " · time fix" if os.path.exists(core.time_fix_path_for(f)) else ""
                     tf += " · 2-bottle" if file_mode(f) else ""
+                    tf += " · no volumes" if file_has_volumes(f) is False else ""
                     solara.Checkbox(label=f"{os.path.basename(f)}  ({core.file_size_gb(f):.2f} GB{tf})",
                                     value=f in selected_files.value, on_value=toggle)
         n = len(selected_files.value)
@@ -245,7 +263,9 @@ def RunOptions():
                               style={"max-width": "180px"})
             solara.Checkbox(label="Apply *_time_fix.xlsx files", value=apply_time_fix)
             solara.Checkbox(label="Keep intermediate filtered_*.h5", value=keep_intermediate)
-            solara.Checkbox(label="Require animal weight", value=require_weight)
+            solara.Checkbox(label="Require animal weight", value=require_weight,
+                            disabled=trace_only.value)
+            solara.Checkbox(label="Trace-only run (allow missing volumes)", value=trace_only)
         with solara.Row(style={"flex-wrap": "wrap", "gap": "16px", "align-items": "center"}):
             solara.Checkbox(label="2-bottle choice", value=two_bottle)
             if two_bottle.value:
@@ -257,8 +277,20 @@ def RunOptions():
             "(use 24 for day-long runs)."
             + (" Each bottle is detected separately; fluid 1 is the lower MPR121 channel "
                "of each pair." if two_bottle.value else "")
-            + ("" if require_weight.value else
+            + (" **Trace-only:** sessions without a recorded volume or weight are kept "
+               "(left blank). If any file has no volumes, volume-based analyses "
+               "(correlation, per-animal fits, mixed model, outliers) are disabled for "
+               "the results." if trace_only.value else
+               "" if require_weight.value else
                " Animals without a recorded weight are **kept** (weight left blank)."))
+        no_vol = [f for f in selected_files.value if file_has_volumes(f) is False]
+        if no_vol and not trace_only.value:
+            solara.Warning(
+                f"{len(no_vol)} selected file(s) have no volumes recorded: "
+                + ", ".join(os.path.basename(f) for f in no_vol[:5])
+                + ("…" if len(no_vol) > 5 else "")
+                + ". They will be skipped as missing data. Tick **Trace-only run** to keep "
+                  "them and just explore the traces (e.g. control/test runs).")
         mismatched = [f for f in selected_files.value
                       if file_mode(f) is not None and file_mode(f) != two_bottle.value]
         if mismatched:
@@ -459,26 +491,45 @@ def SummaryTab(res):
         for f, label in panels:
             d = dets[f]
             lines.append(f"CLiQR{_sfx(label)}: **{d['mean']:.0f} ± {d['sd']:.0f}** licks/session "
-                         f"(mean ± SD) · lick count vs volume **R² = {d['r2']:.4f}**")
+                         f"(mean ± SD)"
+                         + (f" · lick count vs volume **R² = {d['r2']:.4f}**"
+                            if res.has_volumes else ""))
         solara.Markdown("\n\n".join(lines))
-        fig = Figure(figsize=(5 * len(panels), 4), dpi=100)
-        axes = np.atleast_1d(fig.subplots(1, len(panels)))
-        for ax, (f, label) in zip(axes, panels):
-            d = dets[f]
-            ax.scatter(d['x'], d['y'], s=18, color=FLUID_COLORS[f], alpha=0.7)
-            if not np.isnan(d['slope']) and len(d['x']):
-                xs = np.array([d['x'].min(), d['x'].max()])
-                ax.plot(xs, d['intercept'] + d['slope'] * xs, color=GREY, lw=1)
-            ax.set_title(f"CLiQR{_sfx(label)} (R²={d['r2']:.3f})")
-            ax.set_xlabel("Lick Count"); ax.set_ylabel("Volume Consumed (mL)")
-        Plot(fig, [res])
-        with solara.Row():
-            for f, label in panels:
-                solara.Button(f"Export cliqr_licks_vs_vol{core.fluid_tag(f)}.csv", text=True,
-                              on_click=lambda f=f, label=label: export(
-                                  lambda d: core.export_licks_vs_vol(dets[f], d, core.fluid_tag(f)),
-                                  f"licks vs volume{_sfx(label)}"))
+        if not res.has_volumes:
+            solara.Info("Trace-only results: no volumes were recorded for at least one "
+                        "session, so volume-based analyses (correlation, per-animal fits, "
+                        "mixed model, outlier removal) are disabled. Lick traces, behavioral "
+                        "metrics and time courses are still available.")
+        else:
+            LicksVsVolume(res, dets, panels)
+    SummaryTables(res, controls)
 
+
+@solara.component
+def LicksVsVolume(res, dets, panels):
+    """Detection-summary scatter of volume vs lick count (volume results only)."""
+    fig = Figure(figsize=(5 * len(panels), 4), dpi=100)
+    axes = np.atleast_1d(fig.subplots(1, len(panels)))
+    for ax, (f, label) in zip(axes, panels):
+        d = dets[f]
+        ax.scatter(d['x'], d['y'], s=18, color=FLUID_COLORS[f], alpha=0.7)
+        if not np.isnan(d['slope']) and len(d['x']):
+            xs = np.array([d['x'].min(), d['x'].max()])
+            ax.plot(xs, d['intercept'] + d['slope'] * xs, color=GREY, lw=1)
+        ax.set_title(f"CLiQR{_sfx(label)} (R²={d['r2']:.3f})")
+        ax.set_xlabel("Lick Count"); ax.set_ylabel("Volume Consumed (mL)")
+    Plot(fig, [res])
+    with solara.Row():
+        for f, label in panels:
+            solara.Button(f"Export cliqr_licks_vs_vol{core.fluid_tag(f)}.csv", text=True,
+                          on_click=lambda f=f, label=label: export(
+                              lambda d: core.export_licks_vs_vol(dets[f], d, core.fluid_tag(f)),
+                              f"licks vs volume{_sfx(label)}"))
+
+
+@solara.component
+def SummaryTables(res, controls):
+    """Control-cage card + all-sessions table (shown with or without volumes)."""
     with solara.Card("Control cages"):
         solara.Markdown("Controls have sippers but no animal: any detected licks are false "
                         "positives and any volume change is evaporation/leak. They are excluded "
@@ -489,9 +540,10 @@ def SummaryTab(res):
             solara.Markdown(
                 f"False-positive licks / control-{'bottle' if res.two_bottle else 'session'}: "
                 f"mean **{controls['false_positive_licks'].mean():.1f}**, max "
-                f"**{controls['false_positive_licks'].max()}** · evaporation: mean "
-                f"**{controls['evaporation_mL'].mean():.3f} mL**, max "
-                f"**{controls['evaporation_mL'].max():.3f} mL**")
+                f"**{controls['false_positive_licks'].max()}**"
+                + (f" · evaporation: mean **{controls['evaporation_mL'].mean():.3f} mL**, max "
+                   f"**{controls['evaporation_mL'].max():.3f} mL**"
+                   if controls['evaporation_mL'].notna().any() else ""))
             fig, ax = _fig(max(5, 0.5 * len(controls)), 3)
             labels = [f"{r.control} ({r.date}{', ' + r.fluid if res.two_bottle else ''})"
                       for r in controls.itertuples()]
@@ -550,27 +602,30 @@ def PreferenceBlock(res, excl, suffix, title):
             f"discrimination ratio); discrimination index = ({T} − {O}) / ({T} + {O}) "
             f"(0 = no preference). Volumes below 0 are treated as 0 in the ratios. "
             f"Statistics treat **animals** as the unit (each animal's sessions averaged first).\n\n"
-            f"- Volume: **{T} {pa[f'vol_f{target}'].mean():.2f} mL** vs **{O} "
-            f"{pa[f'vol_f{other}'].mean():.2f} mL** per session · difference "
-            f"**{pa['vol_diff'].mean():+.2f} mL** · preference ratio "
-            f"**{pa['vol_pref'].mean():.2f}** · paired t p = {_p('Volume (mL)', 'paired'):.3g}\n"
-            f"- Licks: **{T} {pa[f'licks_f{target}'].mean():.0f}** vs **{O} "
+            + (f"- Volume: **{T} {pa[f'vol_f{target}'].mean():.2f} mL** vs **{O} "
+               f"{pa[f'vol_f{other}'].mean():.2f} mL** per session · difference "
+               f"**{pa['vol_diff'].mean():+.2f} mL** · preference ratio "
+               f"**{pa['vol_pref'].mean():.2f}** · paired t p = "
+               f"{_p('Volume (mL)', 'paired'):.3g}\n" if res.has_volumes else "")
+            + f"- Licks: **{T} {pa[f'licks_f{target}'].mean():.0f}** vs **{O} "
             f"{pa[f'licks_f{other}'].mean():.0f}** per session · preference ratio "
             f"**{pa['licks_pref'].mean():.2f}** · paired t p = {_p('Licks', 'paired'):.3g}\n"
             f"- {len(pa)} animals, {len(table)} sessions")
 
         fig = Figure(figsize=(13, 3.8), dpi=100)
         a0, a1, a2 = fig.subplots(1, 3)
-        # (a) per-animal volume per bottle, paired lines
+        # (a) per-animal volume (licks for trace-only results) per bottle, paired lines
+        m0 = 'vol' if res.has_volumes else 'licks'
         xs = np.array([0, 1])
         for r in pa.itertuples():
-            v = [getattr(r, f"vol_f{target}"), getattr(r, f"vol_f{other}")]
+            v = [getattr(r, f"{m0}_f{target}"), getattr(r, f"{m0}_f{other}")]
             a0.plot(xs, v, color=GREY, lw=0.8, alpha=0.6)
         for x, f in zip(xs, (target, other)):
-            a0.scatter(np.full(len(pa), x), pa[f"vol_f{f}"], s=36, color=FLUID_COLORS[f],
+            a0.scatter(np.full(len(pa), x), pa[f"{m0}_f{f}"], s=36, color=FLUID_COLORS[f],
                        zorder=3, label=names[f], edgecolors="white", linewidths=1)
         a0.set_xticks(xs, [T, O]); a0.set_xlim(-0.5, 1.5)
-        a0.set_ylabel("Volume consumed (mL / session)")
+        a0.set_ylabel("Volume consumed (mL / session)" if res.has_volumes
+                      else "Licks / session")
         a0.set_title("Per animal (session mean)"); a0.legend(fontsize=8)
         # (b) per-animal preference ratios
         for i, (m, (_c, mlabel)) in enumerate(core.PREFERENCE_MEASURES.items()):
@@ -588,6 +643,8 @@ def PreferenceBlock(res, excl, suffix, title):
         # (c) preference across sessions
         x = np.arange(len(by_s))
         for m, color, marker in (('vol', "#333333", "o"), ('licks', "#999999", "s")):
+            if m == 'vol' and not res.has_volumes:
+                continue
             a2.errorbar(x, by_s[f"{m}_pref_mean"], yerr=by_s[f"{m}_pref_sem"], color=color,
                         marker=marker, ms=5, lw=1.5, capsize=3,
                         label=core.PREFERENCE_MEASURES[m][1].split(" (")[0])
@@ -778,8 +835,10 @@ def SessionTraceView(res, animal, s_idx, date, t0, t1, fluid=0):
     w = solara.use_memo(lambda: core.session_window(res, animal, s_idx, t0, t1,
                                                     max_points=PLOT_POINTS, fluid=fluid),
                         [res, animal, s_idx, t0, t1, fluid])
-    title = (f"{animal}{_sfx(res.fluid_label(fluid))} — {date} — consumed "
-             f"{w['consumed_vol']:.2f} mL — {w['n_licks_window']} licks in view")
+    vol = (f" — consumed {w['consumed_vol']:.2f} mL"
+           if np.isfinite(w.get('consumed_vol', np.nan)) else "")
+    title = (f"{animal}{_sfx(res.fluid_label(fluid))} — {date}{vol} — "
+             f"{w['n_licks_window']} licks in view")
     Plot(_trace_plot(w, title, unit=_time_unit(t1 - t0), color=FLUID_COLORS[fluid]),
          [res, animal, s_idx, t0, t1, fluid])
 
@@ -948,7 +1007,8 @@ def Page():
                             + (f" · results: `{os.path.basename(res.path)}`" if res else ""))
         # A plain toggle-button tab bar: only the visible tab is rendered, so
         # nothing reads data for tabs you are not looking at.
-        names = ["Run", "Start/Stop check"] + ([] if res is None else list(RESULT_TABS))
+        names = ["Run", "Start/Stop check"] + ([] if res is None else [
+            n for n in RESULT_TABS if res.has_volumes or n not in VOLUME_TABS])
         current = tab.value if tab.value in names else "Run"
         solara.ToggleButtonsSingle(value=current, values=names, on_value=tab.set,
                                    style={"flex-wrap": "wrap", "margin-bottom": "12px"})
@@ -975,3 +1035,5 @@ RESULT_TABS = {
     "Per-animal": PerAnimalTab,
     "Outliers removed": CleanTab,
 }
+# Tabs that need volumes; hidden for trace-only results (res.has_volumes False).
+VOLUME_TABS = {"Correlation", "Per-animal", "Mixed model", "Outliers removed"}

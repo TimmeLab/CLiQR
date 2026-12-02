@@ -154,6 +154,25 @@ def file_is_two_bottle(path: str) -> bool | None:
         return None
 
 
+def file_has_volumes(path: str) -> bool | None:
+    """True if any sensor (or 2-bottle fluid subgroup) in a raw file has a recorded
+    stop volume; False for trace-only recordings (e.g. control/test runs with no
+    bottle volumes entered); None if unreadable."""
+    found = []
+
+    def _visit(_name, obj):
+        if isinstance(obj, h5py.Group) and 'stop_vol' in obj and 'start_vol' in obj:
+            found.append(True)
+            return True  # stop visiting
+        return None
+    try:
+        with h5py.File(path, 'r') as h5f:
+            h5f.visititems(_visit)
+    except OSError:
+        return None
+    return bool(found)
+
+
 def file_size_gb(path: str) -> float:
     try:
         return os.path.getsize(path) / 1e9
@@ -199,7 +218,8 @@ def capture_prints(log: LogFn):
 
 def process_raw_file(raw_path: str, layout: pd.DataFrame, *, algorithm="basic_threshold",
                      recording_length=2 * 60 * 60, apply_time_fix=True,
-                     require_weight=True, log: LogFn = print, progress=None) -> bool:
+                     require_weight=True, require_volume=True, log: LogFn = print,
+                     progress=None) -> bool:
     """Run lick detection on one raw file -> filtered_*.h5. Returns True if data was missing.
 
     2-bottle files are detected from their two_bottle attr (see filter_data)."""
@@ -223,7 +243,8 @@ def process_raw_file(raw_path: str, layout: pd.DataFrame, *, algorithm="basic_th
             return filter_data(raw_h5, filtered_h5, layout, raw_path[:-3] + '.log',
                                time_fix=time_fix, algorithm=algorithm,
                                recording_length=recording_length, progress=progress,
-                               require_weight=require_weight)
+                               require_weight=require_weight,
+                               require_volume=require_volume)
 
 
 def _copy_channel(in_h5, src, dst):
@@ -236,7 +257,7 @@ def _copy_channel(in_h5, src, dst):
 
 def build_combined(file_infos: list[dict], out_path: str, *, recording_length: float,
                    algorithm: str = "", log: LogFn = print, two_bottle: bool = False,
-                   fluid_names: dict | None = None) -> None:
+                   fluid_names: dict | None = None, has_volumes: bool = True) -> None:
     """Merge filtered_*.h5 files into one results_combined_*.h5, grouped by animal ID.
 
     file_infos: dicts with keys raw, cohort, cohort_dir, layout (DataFrame),
@@ -293,6 +314,7 @@ def build_combined(file_infos: list[dict], out_path: str, *, recording_length: f
         out_h5.attrs['recording_length'] = float(recording_length)
         out_h5.attrs['algorithm'] = algorithm
         out_h5.attrs['two_bottle'] = bool(two_bottle)
+        out_h5.attrs['has_volumes'] = bool(has_volumes)
         if two_bottle:
             names = {**DEFAULT_FLUID_NAMES, **(fluid_names or {})}
             out_h5.attrs['fluid_names'] = json.dumps({str(f): names[f] for f in FLUIDS})
@@ -302,6 +324,7 @@ def build_combined(file_infos: list[dict], out_path: str, *, recording_length: f
 def run_pipeline(selected_files: list[str], base_dir: str, *, algorithm="basic_threshold",
                  recording_length=2 * 60 * 60, apply_time_fix=True, keep_intermediate=False,
                  two_bottle=False, fluid_names: dict | None = None, require_weight=True,
+                 require_volume=True,
                  log: LogFn = print, progress: Callable[[float, str], None] = _noop,
                  should_stop: Callable[[], bool] = lambda: False) -> str | None:
     """Detect licks in every selected raw file, then build the combined results file.
@@ -313,6 +336,12 @@ def run_pipeline(selected_files: list[str], base_dir: str, *, algorithm="basic_t
     `two_bottle` is the analysis mode: files recorded in the other mode are
     skipped (with a log line), since 1- and 2-bottle sessions cannot share one
     combined file. `fluid_names` ({1: "Water", 2: "Sucrose"}) label the bottles.
+
+    `require_volume=False` is a trace-only run (e.g. control recordings with no
+    volumes): sessions are kept with NaN volumes and the combined file is marked
+    has_volumes=False (if any used file lacks volumes) so volume-based analyses
+    are switched off. Opt-in only, so forgotten volumes in a real experiment
+    still get flagged as missing data by default.
     """
     layouts, infos = {}, []
     for f in selected_files:
@@ -347,7 +376,8 @@ def run_pipeline(selected_files: list[str], base_dir: str, *, algorithm="basic_t
             missing = process_raw_file(fi['raw'], fi['layout'], algorithm=algorithm,
                                        recording_length=recording_length,
                                        apply_time_fix=apply_time_fix,
-                                       require_weight=require_weight, log=log, progress=_p)
+                                       require_weight=require_weight,
+                                       require_volume=require_volume, log=log, progress=_p)
         except Exception as exc:  # keep going with the other files
             log(f"ERROR processing {name}: {exc!r}")
             continue
@@ -366,7 +396,10 @@ def run_pipeline(selected_files: list[str], base_dir: str, *, algorithm="basic_t
         sorted({fi['cohort'] for fi in usable}), [d for d in dates if d]))
     build_combined(usable, out_path, recording_length=recording_length,
                    algorithm=algorithm, log=log, two_bottle=two_bottle,
-                   fluid_names=fluid_names)
+                   fluid_names=fluid_names,
+                   # None (unreadable) is not evidence of missing volumes
+                   has_volumes=require_volume or all(file_has_volumes(fi['raw']) is not False
+                                                     for fi in usable))
     log(f"Combined results written to {out_path}")
 
     if not keep_intermediate:
@@ -392,6 +425,8 @@ class CombinedResults:
     attrs: dict = field(default_factory=dict)
     two_bottle: bool = False
     fluid_names: dict = field(default_factory=dict)  # {1: "Fluid 1", 2: "Fluid 2"}
+    # False for trace-only results (no volumes): correlation/model analyses are off.
+    has_volumes: bool = True
 
     @property
     def animal_ids(self) -> list[str]:
@@ -524,9 +559,11 @@ def load_combined(path: str) -> CombinedResults:
     if two_bottle:
         stored = json.loads(attrs['fluid_names']) if 'fluid_names' in attrs else {}
         fluid_names = {f: stored.get(str(f), DEFAULT_FLUID_NAMES[f]) for f in FLUIDS}
+    has_volumes = (bool(attrs.get('has_volumes', True))
+                   and bool(sessions['consumed_vol'].notna().any()))
     return CombinedResults(path=path, sessions=sessions, dates=dates, files=files,
                            recording_length=rec_len, attrs=attrs, two_bottle=two_bottle,
-                           fluid_names=fluid_names)
+                           fluid_names=fluid_names, has_volumes=has_volumes)
 
 
 def list_combined_files(base_dir: str) -> list[str]:

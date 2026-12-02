@@ -194,7 +194,8 @@ def parse_time_fix(time_fix):
     return overrides
 
 
-def filter_data(raw_h5f, filtered_h5f, sensor_animal_map, logfile, time_fix=None, algorithm='basic_threshold', recording_length=2*60*60, progress=None, require_weight=True):
+def filter_data(raw_h5f, filtered_h5f, sensor_animal_map, logfile, time_fix=None, algorithm='basic_threshold', recording_length=2*60*60, progress=None, require_weight=True,
+                require_volume=True):
     """This organizes the data by animal and handles some common issues relating to
     recording start/stop times, volumes, and weights. Current algorithm choices:
         - basic_threshold
@@ -221,6 +222,9 @@ def filter_data(raw_h5f, filtered_h5f, sensor_animal_map, logfile, time_fix=None
 
     `require_weight=False` keeps animals whose weight was never recorded (their
     weight is saved as NaN) instead of dropping them as missing data.
+
+    `require_volume=False` does the same for volumes (consumed_vol saved as NaN):
+    used for trace-only runs (e.g. control/test recordings with no bottle volumes).
     """
     algorithms = {
         'basic_threshold': basic_algorithm,
@@ -279,6 +283,8 @@ def filter_data(raw_h5f, filtered_h5f, sensor_animal_map, logfile, time_fix=None
                                    fluid=fluid)
         if not require_weight and 'weight' not in data and not is_control(animal):
             data['weight'] = np.nan  # kept on purpose; see require_weight
+        if not require_volume and 'consumed_vol' not in data:
+            data['consumed_vol'] = np.nan  # trace-only run; see require_volume
         missing_data = algorithms[algorithm]({animal: data}, filtered_h5f, logfile, **extra)
         del data
         if progress is not None:
