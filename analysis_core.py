@@ -48,6 +48,8 @@ _DATE_RE = re.compile(r'raw_data_(\d{4}-\d{2}-\d{2})_')
 
 ALGORITHMS = {
     "basic_threshold": "Basic threshold (manuscript)",
+    "hierarchical": "Hierarchical threshold (experimental)",
+    "localized": "Localized prominence (experimental)",
     "hilbert": "Hilbert envelope (experimental)",
     "ml": "ML cascade (needs torch)",
 }
