@@ -744,14 +744,20 @@ def control_summary(res: CombinedResults) -> pd.DataFrame:
     return out.sort_values(keys).reset_index(drop=True)
 
 
-def mad_based_outliers(r, thresh=3.5):
-    """Flag points where |r - median(r)| > thresh * (1.4826 * MAD)."""
+def mad_scores(r):
+    """Signed robust z-scores (r - median(r)) / (1.4826 * MAD); 0 everywhere if MAD == 0.
+    Positive = more volume than the fit predicts for that lick count."""
     r = np.asarray(r, dtype=float)
     med = np.median(r)
     mad = np.median(np.abs(r - med))
     if mad == 0:
-        return np.zeros_like(r, dtype=bool)
-    return np.abs(r - med) > thresh * 1.4826 * mad
+        return np.zeros_like(r)
+    return (r - med) / (1.4826 * mad)
+
+
+def mad_based_outliers(r, thresh=3.5):
+    """Flag points where |r - median(r)| > thresh * (1.4826 * MAD)."""
+    return np.abs(mad_scores(r)) > thresh
 
 
 def correlation_data(res: CombinedResults, fluid: int | None = None) -> pd.DataFrame:
@@ -768,7 +774,7 @@ def correlation_analysis(res: CombinedResults, mad_thresh: float = 3.5,
     df = correlation_data(res, fluid)
     out = {'data': df, 'ok': len(df) >= 3}
     if not out['ok']:
-        out['outliers'] = df.iloc[0:0].assign(label=[])
+        out['outliers'] = df.iloc[0:0].assign(label=[], mad_score=[])
         return out
     x = df['n_licks'].to_numpy(float)
     y = df['consumed_vol'].to_numpy(float)
@@ -779,6 +785,7 @@ def correlation_analysis(res: CombinedResults, mad_thresh: float = 3.5,
     resid_r = y - rlm.predict(X)
     is_out = mad_based_outliers(resid_r, thresh=mad_thresh)
     outliers = df[is_out].copy()
+    outliers['mad_score'] = mad_scores(resid_r)[is_out]
     outliers['label'] = [f"{a}  —  {d}" + (f"  —  {res.fluid_label(f)}" if f else "")
                          for a, d, f in zip(outliers['animal_id'], outliers['date'],
                                             outliers['fluid'])]
@@ -798,8 +805,11 @@ def refit_excluding(res: CombinedResults, excluded: set, fluid: int | None = Non
     y = df['consumed_vol'].to_numpy(float)[keep]
     out = {'x': x, 'y': y, 'n_excluded': int((~keep).sum()), 'ok': x.size >= 3}
     if out['ok']:
-        mdl = sm.OLS(y, sm.add_constant(x)).fit()
-        out.update(ols=mdl, robust=mdl.get_robustcov_results(cov_type='HC3'))
+        X = sm.add_constant(x)
+        mdl = sm.OLS(y, X).fit()
+        rlm = sm.RLM(y, X, M=sm.robust.norms.HuberT()).fit()
+        out.update(ols=mdl, robust=mdl.get_robustcov_results(cov_type='HC3'),
+                   rlm=rlm, resid_r=y - rlm.predict(X))
     return out
 
 
@@ -826,6 +836,240 @@ def per_animal_fits(res: CombinedResults, min_sessions: int = 3, fluid: int | No
     table = (pd.DataFrame(rows, columns=cols)
              .sort_values('slope_mL_per_lick').reset_index(drop=True))
     return table, fits, skipped
+
+
+# ---------------------------------------------------------------------------
+# Mixed-model regression + R²_GLMM (Nakagawa & Schielzeth 2013, MEE 4:133-142)
+# ---------------------------------------------------------------------------
+# Sessions are not independent: each animal contributes several sessions and
+# every animal shares each session's conditions (rig, time of day, run length).
+# A linear mixed model with crossed random intercepts handles both:
+#     y_ij = X_ij b + a_i + c_j + e_ij,  a_i ~ N(0, s2_a), c_j ~ N(0, s2_c)
+# R² for that model (eqns 26-30, Gaussian so no distribution-specific term):
+#     marginal    R²_m = s2_f / (s2_f + sum(s2_l) + s2_e)
+#     conditional R²_c = (s2_f + sum(s2_l)) / (s2_f + sum(s2_l) + s2_e)
+# with s2_f = var(X b) (eqn 27) over every fixed effect (licks and any
+# categorical covariate). PCV (eqns 31-33) is 1 - s2 / s2_null per component,
+# against the intercept-only model with the same random effects.
+#
+# Optional per-animal random slope on the predictor, uncorrelated with the
+# intercept (lme4: (x || animal)). Its contribution to the R² denominators is
+# Johnson's (2014, MEE 5:944) extension: the animal-level variance averaged over
+# the observations, s2_a + s2_slope * mean(x²).
+MIXED_RANDOM_EFFECTS = {'animal': 'animal_id', 'session': 'session'}
+MIXED_FIXED_COVARIATES = {'date': 'date', 'session': 'session'}
+MIN_RANDOM_LEVELS = 5         # fewer levels -> variance estimate is unreliable
+MIN_SLOPE_OBS_PER_ANIMAL = 3  # a slope per animal needs >= 3 points each
+_XS = '_x_scaled'             # predictor / sd: keeps the slope variance well-scaled
+
+
+def _fit_crossed_lmm(df: pd.DataFrame, formula: str, vc: dict, reml: bool):
+    """Fit `formula` with the variance components `vc` ({name: vc formula}).
+    statsmodels expresses crossed effects as variance components inside a
+    single all-encompassing group (no group-level intercept: re_formula='0').
+    Returns (fit, {name: variance})."""
+    import statsmodels.formula.api as smf
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # convergence/boundary chatter; checked via converged
+        mdl = smf.mixedlm(formula, df, groups=np.ones(len(df)), re_formula="0",
+                          vc_formula=vc)
+        fit = None
+        for method in ('lbfgs', 'powell', 'nm'):
+            try:
+                fit = mdl.fit(reml=reml, method=method)
+            except (np.linalg.LinAlgError, ValueError):
+                continue
+            if fit.converged:
+                break
+    if fit is None:
+        raise RuntimeError("mixed model failed to fit")
+    # vcomp follows the sorted vc_formula keys.
+    return fit, dict(zip(sorted(vc), (float(v) for v in fit.vcomp)))
+
+
+def slope_eligible(df: pd.DataFrame) -> bool:
+    """True when every animal has enough sessions for a per-animal slope."""
+    counts = df.groupby('animal_id').size()
+    return len(counts) >= 2 and int(counts.min()) >= MIN_SLOPE_OBS_PER_ANIMAL
+
+
+def mixed_model_data(res: CombinedResults, *, response: str = 'consumed_vol',
+                     predictor: str = 'n_licks', sessions: Iterable[int] | None = None,
+                     exclude: set | frozenset = frozenset(),
+                     fluid: int | None = None) -> pd.DataFrame:
+    """The rows a mixed model is fitted to (correlation rows minus exclusions)."""
+    df = correlation_data(res, fluid)
+    keep = np.array([(s, a, f) not in exclude
+                     for s, a, f in zip(df['session'], df['animal_id'], df['fluid'])], bool)
+    df = df[keep]
+    if sessions is not None:
+        df = df[df['session'].isin(set(sessions))]
+    df = df.dropna(subset=[response, predictor]).reset_index(drop=True)
+    return df.astype({response: float, predictor: float})
+
+
+def mixed_model_r2(res: CombinedResults, *, response: str = 'consumed_vol',
+                   predictor: str = 'n_licks', random: Iterable[str] = ('animal', 'session'),
+                   fixed: str | None = None, random_slope: bool = False,
+                   sessions: Iterable[int] | None = None,
+                   exclude: set | frozenset = frozenset(), fluid: int | None = None) -> dict:
+    """LMM `response ~ predictor [+ C(fixed)]` with crossed random intercepts and/or
+    an uncorrelated per-animal random slope, plus Nakagawa & Schielzeth
+    (2013) marginal / conditional R², per-component PCV against the intercept-only
+    model, and a likelihood-ratio test of the predictor.
+
+    `fixed` ('date' or 'session') adds that column as a categorical fixed effect; a
+    session random intercept is then dropped if fixed == 'session'. Variance
+    components come from REML fits (as lmer does). The LRT compares ML refits of
+    the model with and without the predictor (the fixed covariate stays in both),
+    since REML likelihoods of models with different fixed effects are not
+    comparable."""
+    from scipy import stats
+    df = mixed_model_data(res, response=response, predictor=predictor, sessions=sessions,
+                          exclude=exclude, fluid=fluid)
+    notes = []
+    random = [r for r in MIXED_RANDOM_EFFECTS if r in set(random)]
+    if fixed == 'session' and 'session' in random:
+        random.remove('session')
+        notes.append("Session is a fixed effect, so its random intercept was dropped.")
+    n_levels = {r: int(df[c].nunique()) for r, c in MIXED_RANDOM_EFFECTS.items()}
+    out = {'data': df, 'n': len(df), 'response': response, 'predictor': predictor,
+           'fixed': fixed, 'random_slope': False, 'notes': notes}
+    if fixed:
+        n_fix = int(df[MIXED_FIXED_COVARIATES[fixed]].nunique())
+        if n_fix < 2:
+            notes.append(f"Fixed effect '{fixed}' has one level in the selected data; omitted.")
+            fixed = None
+        out['fixed'] = fixed
+        out['n_fixed_levels'] = n_fix
+    dropped = [r for r in random if n_levels[r] < 2]
+    if dropped:
+        notes.append("Dropped random effect(s) with < 2 levels: " + ", ".join(dropped) + ".")
+    random = [r for r in random if r not in dropped]
+    if random_slope:
+        # Without an animal intercept this is (0 + x | animal): every animal's line
+        # shares the fixed intercept. Meaningful because x = 0 (no licks) is a real
+        # zero; the predictor is only scaled, never centred.
+        if not slope_eligible(df):
+            notes.append(f"Random slope needs >= {MIN_SLOPE_OBS_PER_ANIMAL} sessions for "
+                         f"every animal; not fitted.")
+        else:
+            out['random_slope'] = True
+    # Grouping levels that carry variance in R² (animal also via a slope alone).
+    levels = random + (['animal'] if out['random_slope'] and 'animal' not in random else [])
+    levels = [r for r in MIXED_RANDOM_EFFECTS if r in levels]
+    out.update(random=random, levels=levels, n_levels={r: n_levels[r] for r in levels},
+               few_levels=[r for r in levels if n_levels[r] < MIN_RANDOM_LEVELS])
+    if len(df) < 5 or not levels:
+        out['ok'] = False
+        out['reason'] = ("Need at least 5 observations and a random effect with 2 or more "
+                         "levels.")
+        return out
+
+    x = df[predictor].to_numpy(float)
+    sx = float(np.std(x, ddof=1)) or 1.0
+    df[_XS] = x / sx
+    vc = {name: f"0 + C({MIXED_RANDOM_EFFECTS[name]})" for name in random}
+    if out['random_slope']:
+        vc['animal_slope'] = f"0 + C(animal_id):{_XS}"
+    cov = f" + C({MIXED_FIXED_COVARIATES[fixed]})" if fixed else ""
+    f_full = f"{response} ~ {_XS}{cov}"
+    f_cov = f"{response} ~ 1{cov}"
+    f_icpt = f"{response} ~ 1"
+
+    fit, vc_fit = _fit_crossed_lmm(df, f_full, vc, reml=True)
+    null, vc0 = _fit_crossed_lmm(df, f_icpt, vc, reml=True)
+    s2_e, s2_e0 = float(fit.scale), float(null.scale)
+
+    # eqn 27: variance of the fixed-effect predictions (all fixed effects); ddof=1
+    # matches var() in the paper's R code.
+    exog = fit.model.exog
+    s2_f = float(np.var(exog @ fit.fe_params.to_numpy(), ddof=1))
+    s2_f_pred = float(np.var(fit.fe_params[_XS] * df[_XS].to_numpy(), ddof=1))
+
+    xs2 = float(np.mean(df[_XS].to_numpy() ** 2))
+
+    def _level_vars(v):
+        """Per-level variance used in the R² denominators (Johnson 2014 for slopes)."""
+        lv = {r: v[r] for r in random}
+        if 'animal_slope' in v:
+            lv['animal'] = v.get('animal', 0.0) + v['animal_slope'] * xs2
+        return lv
+    lv, lv0 = _level_vars(vc_fit), _level_vars(vc0)
+    s2_r = sum(lv.values())
+    total = s2_f + s2_r + s2_e
+    r2_m = s2_f / total
+    r2_c = (s2_f + s2_r) / total
+
+    def _pcv(a, b):
+        return 1 - a / b if b > 0 else float('nan')
+    pcv = {'residual': _pcv(s2_e, s2_e0)}
+    pcv.update({k: _pcv(vc_fit[k], vc0[k]) for k in vc_fit})
+
+    fit_ml, _ = _fit_crossed_lmm(df, f_full, vc, reml=False)
+    null_ml, _ = _fit_crossed_lmm(df, f_cov, vc, reml=False)
+    lr = max(0.0, 2 * (fit_ml.llf - null_ml.llf))
+
+    # Intra-class correlations of the intercept-only model: share of the
+    # response's variance at each level before any fixed effect. Taken from a
+    # random-intercept-only null: with no fixed licks term, a random slope on
+    # licks would absorb the licks effect and inflate the animal share.
+    # Only random intercepts have an ICC (none in a slope-only model).
+    if out['random_slope'] and random:
+        vc_int = {k: v for k, v in vc.items() if k != 'animal_slope'}
+        null_int, lvi = _fit_crossed_lmm(df, f_icpt, vc_int, reml=True)
+        s2_ei = float(null_int.scale)
+    else:
+        lvi, s2_ei = lv0, s2_e0
+    total0 = s2_ei + sum(lvi[r] for r in random)
+    icc = {r: lvi[r] / total0 for r in random}
+
+    ci = fit.conf_int().loc[_XS]
+    # Report variances of slopes per raw predictor unit (mL/lick)².
+    var_random = {k: (v / sx ** 2 if k == 'animal_slope' else v) for k, v in vc_fit.items()}
+    var_random0 = {k: (v / sx ** 2 if k == 'animal_slope' else v) for k, v in vc0.items()}
+    out.update(
+        ok=True, fit=fit, null=null, fit_ml=fit_ml, null_ml=null_ml,
+        intercept=float(fit.fe_params['Intercept']),
+        slope=float(fit.fe_params[_XS]) / sx, slope_se=float(fit.bse_fe[_XS]) / sx,
+        slope_p=float(fit.pvalues[_XS]),
+        slope_ci=(float(ci.iloc[0]) / sx, float(ci.iloc[1]) / sx),
+        fixed_effects={k: float(v) for k, v in fit.fe_params.items() if k != _XS},
+        lrt_stat=lr, lrt_p=float(stats.chi2.sf(lr, 1)),
+        var_fixed=s2_f, var_fixed_predictor=s2_f_pred,
+        var_random=var_random, var_random_null=var_random0,
+        var_level=lv, var_resid=s2_e, var_resid_null=s2_e0,
+        r2_marginal=r2_m, r2_conditional=r2_c, pcv=pcv, icc_null=icc,
+        converged=bool(fit.converged and null.converged),
+        fitted=np.asarray(fit.fittedvalues, float), resid=np.asarray(fit.resid, float),
+    )
+    return out
+
+
+def mixed_model_table(m: dict) -> pd.DataFrame:
+    """Flat one-row-per-quantity summary of a mixed_model_r2 result (for export)."""
+    rows = [('n_observations', m['n']), ('fixed_covariate', m['fixed'] or ''),
+            ('random_slope_animal', m['random_slope']),
+            ('fixed_intercept', m['intercept']), ('fixed_slope', m['slope']),
+            ('slope_SE', m['slope_se']), ('slope_wald_p', m['slope_p']),
+            ('slope_CI95_low', m['slope_ci'][0]), ('slope_CI95_high', m['slope_ci'][1]),
+            ('LRT_chi2_df1', m['lrt_stat']), ('LRT_p', m['lrt_p'])]
+    rows += [(f'fixed_{k}', v) for k, v in m['fixed_effects'].items() if k != 'Intercept']
+    rows += [('var_fixed', m['var_fixed']), ('var_fixed_predictor_only', m['var_fixed_predictor']),
+             ('var_residual', m['var_resid']), ('var_residual_null', m['var_resid_null'])]
+    for r in m['levels']:
+        rows += [(f'n_levels_{r}', m['n_levels'][r])]
+    for k in m['var_random']:
+        rows += [(f'var_{k}', m['var_random'][k]), (f'var_{k}_null', m['var_random_null'][k]),
+                 (f'PCV_{k}', m['pcv'][k])]
+    for r in m['levels']:
+        rows += [(f'var_level_{r}_in_R2', m['var_level'][r])]
+    rows += [(f'ICC_null_{r}', v) for r, v in m['icc_null'].items()]
+    rows += [('PCV_residual', m['pcv']['residual']),
+             ('R2_GLMM_marginal', m['r2_marginal']),
+             ('R2_GLMM_conditional', m['r2_conditional']),
+             ('converged', m['converged'])]
+    return pd.DataFrame(rows, columns=['quantity', 'value'])
 
 
 def correlation_ceiling(res: CombinedResults, step_ml: float = 0.05, fluid: int | None = None):
@@ -1192,6 +1436,12 @@ def export_clean_regression(fit: dict, out_dir: str, tag: str = "") -> list[str]
 def export_per_animal(table: pd.DataFrame, out_dir: str, tag: str = "") -> list[str]:
     p = os.path.join(out_dir, f"per_animal_lick_vs_volume_fits{tag}.csv")
     table.to_csv(p, index=False)
+    return [p]
+
+
+def export_mixed_model(m: dict, out_dir: str, tag: str = "", suffix: str = "") -> list[str]:
+    p = os.path.join(out_dir, f"mixed_model_licks_vs_vol{tag}{suffix}.csv")
+    mixed_model_table(m).to_csv(p, index=False)
     return [p]
 
 
