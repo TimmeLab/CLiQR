@@ -63,7 +63,7 @@ tab = solara.reactive("Run")
 
 _stop_event = threading.Event()
 MAX_LOG_LINES = 3000
-PLOT_POINTS = 4000
+PLOT_POINTS = 6000  # >= 30 s at ~150 Hz, so the 30 s zoom shows every sample
 BLUE, RED, GREY = "#1f77b4", "#d62728", "#7f7f7f"
 # 2-bottle: one fixed hue per bottle wherever both share an axis (fluid 0 =
 # 1-bottle data keeps the original trace blue). Checked for colour-blind
@@ -168,8 +168,10 @@ def run_analysis_task():
 # Plot helpers
 # ---------------------------------------------------------------------------
 def _time_unit(seconds: float):
-    """Pick hours for long spans (24 h runs), minutes otherwise."""
-    return (3600.0, "h") if seconds > 3 * 3600 else (60.0, "min")
+    """Pick hours for long spans (24 h runs), seconds for short zooms, minutes otherwise."""
+    if seconds > 3 * 3600:
+        return 3600.0, "h"
+    return (1.0, "s") if seconds <= 120 else (60.0, "min")
 
 
 def _fig(w=7.0, h=3.2):
@@ -195,9 +197,11 @@ def _band(ax, x, mat, label, color=BLUE):
     ax.plot(x, mean, "-o", color=color, ms=3, lw=1.5, label=label)
 
 
-def _trace_plot(w, title, unit=None, vlines=(), t_offset=0.0, color=BLUE):
-    """Plot a (possibly decimated) window from analysis_core.read_window/session_window."""
-    fig, ax = _fig(10, 3.2)
+def _trace_plot(w, title, unit=None, vlines=(), t_offset=0.0, color=BLUE, ax=None):
+    """Plot a (possibly decimated) window from analysis_core.read_window/session_window.
+
+    Pass `ax` to draw into an existing axes (e.g. one row of a multi-panel figure)."""
+    fig, ax = _fig(10, 3.2) if ax is None else (ax.figure, ax)
     span = (w['t'][-1] - w['t'][0]) if len(w['t']) else 0
     scale, uname = unit or _time_unit(span)
     t = (w['t'] - t_offset) / scale
@@ -815,7 +819,7 @@ def TracesTab(res):
     with solara.Row(style={"align-items": "center"}):
         solara.Button("◀", on_click=lambda: pan(-1), disabled=lo <= 0)
         solara.Button("▶", on_click=lambda: pan(1), disabled=hi >= total)
-        for label, width_s in (("1 min", 60), ("10 min", 600), ("1 h", 3600)):
+        for label, width_s in (("30 s", 30), ("1 min", 60), ("10 min", 600), ("1 h", 3600)):
             if width_s < duration:
                 solara.Button(label, text=True, on_click=lambda w=width_s / scale: set_window(
                     (min(lo, total - w), min(lo, total - w) + w)))
