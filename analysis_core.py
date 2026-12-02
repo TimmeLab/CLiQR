@@ -39,8 +39,8 @@ import h5py
 import numpy as np
 import pandas as pd
 
-from data_analysis import (FLUIDS, SENSOR_BOARD_MAP, filter_data, fluid_group_name,
-                           is_control)
+from data_analysis import (FLUIDS, SENSOR_BOARD_MAP, compute_lick_durations, filter_data,
+                           fluid_group_name, is_control)
 
 LAYOUT_NAMES = ("layout_w_controls.csv", "layout.csv")
 RAW_PATTERN = "raw_data_*.h5"
@@ -48,6 +48,8 @@ _DATE_RE = re.compile(r'raw_data_(\d{4}-\d{2}-\d{2})_')
 
 ALGORITHMS = {
     "basic_threshold": "Basic threshold (manuscript)",
+    "hierarchical": "Hierarchical threshold (experimental)",
+    "localized": "Localized prominence (experimental)",
     "hilbert": "Hilbert envelope (experimental)",
     "ml": "ML cascade (needs torch)",
 }
@@ -55,7 +57,9 @@ ALGORITHMS = {
 # Big per-session datasets copied file-to-file inside HDF5 (never through numpy).
 _SESSION_DATASETS = ('lick_indices', 'lick_times', 'cap_data', 'time_data',
                      'used_start_idx', 'used_stop_idx')
-_OPTIONAL_DATASETS = ('ILIs', 'bout_lick_counts', 'bout_durations', 'bout_start_times')
+_OPTIONAL_DATASETS = ('ILIs', 'bout_lick_counts', 'bout_durations', 'bout_start_times',
+                      'lick_durations', 'lick_depths', 'lick_onsets', 'lick_offsets',
+                      'bout_median_lick_durations')
 
 DEFAULT_FLUID_NAMES = {1: "Fluid 1", 2: "Fluid 2"}
 
@@ -150,6 +154,25 @@ def file_is_two_bottle(path: str) -> bool | None:
         return None
 
 
+def file_has_volumes(path: str) -> bool | None:
+    """True if any sensor (or 2-bottle fluid subgroup) in a raw file has a recorded
+    stop volume; False for trace-only recordings (e.g. control/test runs with no
+    bottle volumes entered); None if unreadable."""
+    found = []
+
+    def _visit(_name, obj):
+        if isinstance(obj, h5py.Group) and 'stop_vol' in obj and 'start_vol' in obj:
+            found.append(True)
+            return True  # stop visiting
+        return None
+    try:
+        with h5py.File(path, 'r') as h5f:
+            h5f.visititems(_visit)
+    except OSError:
+        return None
+    return bool(found)
+
+
 def file_size_gb(path: str) -> float:
     try:
         return os.path.getsize(path) / 1e9
@@ -195,7 +218,8 @@ def capture_prints(log: LogFn):
 
 def process_raw_file(raw_path: str, layout: pd.DataFrame, *, algorithm="basic_threshold",
                      recording_length=2 * 60 * 60, apply_time_fix=True,
-                     require_weight=True, log: LogFn = print, progress=None) -> bool:
+                     require_weight=True, require_volume=True, log: LogFn = print,
+                     progress=None) -> bool:
     """Run lick detection on one raw file -> filtered_*.h5. Returns True if data was missing.
 
     2-bottle files are detected from their two_bottle attr (see filter_data)."""
@@ -219,7 +243,8 @@ def process_raw_file(raw_path: str, layout: pd.DataFrame, *, algorithm="basic_th
             return filter_data(raw_h5, filtered_h5, layout, raw_path[:-3] + '.log',
                                time_fix=time_fix, algorithm=algorithm,
                                recording_length=recording_length, progress=progress,
-                               require_weight=require_weight)
+                               require_weight=require_weight,
+                               require_volume=require_volume)
 
 
 def _copy_channel(in_h5, src, dst):
@@ -232,7 +257,7 @@ def _copy_channel(in_h5, src, dst):
 
 def build_combined(file_infos: list[dict], out_path: str, *, recording_length: float,
                    algorithm: str = "", log: LogFn = print, two_bottle: bool = False,
-                   fluid_names: dict | None = None) -> None:
+                   fluid_names: dict | None = None, has_volumes: bool = True) -> None:
     """Merge filtered_*.h5 files into one results_combined_*.h5, grouped by animal ID.
 
     file_infos: dicts with keys raw, cohort, cohort_dir, layout (DataFrame),
@@ -289,6 +314,7 @@ def build_combined(file_infos: list[dict], out_path: str, *, recording_length: f
         out_h5.attrs['recording_length'] = float(recording_length)
         out_h5.attrs['algorithm'] = algorithm
         out_h5.attrs['two_bottle'] = bool(two_bottle)
+        out_h5.attrs['has_volumes'] = bool(has_volumes)
         if two_bottle:
             names = {**DEFAULT_FLUID_NAMES, **(fluid_names or {})}
             out_h5.attrs['fluid_names'] = json.dumps({str(f): names[f] for f in FLUIDS})
@@ -298,6 +324,7 @@ def build_combined(file_infos: list[dict], out_path: str, *, recording_length: f
 def run_pipeline(selected_files: list[str], base_dir: str, *, algorithm="basic_threshold",
                  recording_length=2 * 60 * 60, apply_time_fix=True, keep_intermediate=False,
                  two_bottle=False, fluid_names: dict | None = None, require_weight=True,
+                 require_volume=True,
                  log: LogFn = print, progress: Callable[[float, str], None] = _noop,
                  should_stop: Callable[[], bool] = lambda: False) -> str | None:
     """Detect licks in every selected raw file, then build the combined results file.
@@ -309,6 +336,12 @@ def run_pipeline(selected_files: list[str], base_dir: str, *, algorithm="basic_t
     `two_bottle` is the analysis mode: files recorded in the other mode are
     skipped (with a log line), since 1- and 2-bottle sessions cannot share one
     combined file. `fluid_names` ({1: "Water", 2: "Sucrose"}) label the bottles.
+
+    `require_volume=False` is a trace-only run (e.g. control recordings with no
+    volumes): sessions are kept with NaN volumes and the combined file is marked
+    has_volumes=False (if any used file lacks volumes) so volume-based analyses
+    are switched off. Opt-in only, so forgotten volumes in a real experiment
+    still get flagged as missing data by default.
     """
     layouts, infos = {}, []
     for f in selected_files:
@@ -343,7 +376,8 @@ def run_pipeline(selected_files: list[str], base_dir: str, *, algorithm="basic_t
             missing = process_raw_file(fi['raw'], fi['layout'], algorithm=algorithm,
                                        recording_length=recording_length,
                                        apply_time_fix=apply_time_fix,
-                                       require_weight=require_weight, log=log, progress=_p)
+                                       require_weight=require_weight,
+                                       require_volume=require_volume, log=log, progress=_p)
         except Exception as exc:  # keep going with the other files
             log(f"ERROR processing {name}: {exc!r}")
             continue
@@ -362,7 +396,10 @@ def run_pipeline(selected_files: list[str], base_dir: str, *, algorithm="basic_t
         sorted({fi['cohort'] for fi in usable}), [d for d in dates if d]))
     build_combined(usable, out_path, recording_length=recording_length,
                    algorithm=algorithm, log=log, two_bottle=two_bottle,
-                   fluid_names=fluid_names)
+                   fluid_names=fluid_names,
+                   # None (unreadable) is not evidence of missing volumes
+                   has_volumes=require_volume or all(file_has_volumes(fi['raw']) is not False
+                                                     for fi in usable))
     log(f"Combined results written to {out_path}")
 
     if not keep_intermediate:
@@ -388,6 +425,8 @@ class CombinedResults:
     attrs: dict = field(default_factory=dict)
     two_bottle: bool = False
     fluid_names: dict = field(default_factory=dict)  # {1: "Fluid 1", 2: "Fluid 2"}
+    # False for trace-only results (no volumes): correlation/model analyses are off.
+    has_volumes: bool = True
 
     @property
     def animal_ids(self) -> list[str]:
@@ -416,6 +455,35 @@ class CombinedResults:
 def _scalar(ds):
     v = ds[()]
     return float(np.asarray(v).ravel()[0]) if np.size(v) else float('nan')
+
+
+def _median_ms(ds) -> float:
+    """Median of the finite values of a durations dataset, in ms (NaN if none)."""
+    if ds is None:
+        return float('nan')
+    a = ds[()]
+    a = a[np.isfinite(a)]
+    return float(np.median(a) * 1000) if a.size else float('nan')
+
+
+_LICK_MEASURES = ('lick_durations', 'lick_depths', 'lick_onsets', 'lick_offsets')
+
+
+def _lick_measures(g, keys=_LICK_MEASURES) -> dict:
+    """Per-lick duration/depth/onset/offset arrays for one channel group. Read from
+    the file when stored; otherwise (combined files made before these were added)
+    measured from the stored trace and lick indices, so older results still get them."""
+    if all(k in g for k in keys):
+        return {k: g[k][()] for k in keys}
+    if not all(k in g for k in ('cap_data', 'time_data', 'lick_indices')):
+        return {k: np.array([]) for k in keys}
+    m = compute_lick_durations(g['cap_data'][()], g['time_data'][()], g['lick_indices'][()])
+    return {k: m[k] for k in keys}
+
+
+def _lick_durations(g) -> np.ndarray:
+    """Per-lick durations (s) for one channel group (see _lick_measures)."""
+    return _lick_measures(g, ('lick_durations',))['lick_durations']
 
 
 def _channel(g, fluid: int):
@@ -452,6 +520,9 @@ def load_combined(path: str) -> CombinedResults:
                         'consumed_vol': _scalar(c['consumed_vols']) if 'consumed_vols' in c else np.nan,
                         'weight': weight,
                         'n_bouts': int(c['bout_lick_counts'].shape[0]) if 'bout_lick_counts' in c else 0,
+                        # NaN for combined files made before lick durations existed
+                        # (pooled_metrics computes those on the fly instead).
+                        'median_lick_duration_ms': _median_ms(c.get('lick_durations')),
                         'duration_s': duration,
                         'n_samples': n_samples,
                         'raw_h5': str(g.attrs.get('raw_h5', '')),
@@ -460,6 +531,7 @@ def load_combined(path: str) -> CombinedResults:
                     })
     sessions = pd.DataFrame(rows, columns=[
         'animal_id', 'session', 'fluid', 'n_licks', 'consumed_vol', 'weight', 'n_bouts',
+        'median_lick_duration_ms',
         'duration_s', 'n_samples', 'raw_h5', 'date_attr', 'is_control'])
     n_sessions = int(sessions['session'].max()) + 1 if len(sessions) else 0
 
@@ -487,9 +559,11 @@ def load_combined(path: str) -> CombinedResults:
     if two_bottle:
         stored = json.loads(attrs['fluid_names']) if 'fluid_names' in attrs else {}
         fluid_names = {f: stored.get(str(f), DEFAULT_FLUID_NAMES[f]) for f in FLUIDS}
+    has_volumes = (bool(attrs.get('has_volumes', True))
+                   and bool(sessions['consumed_vol'].notna().any()))
     return CombinedResults(path=path, sessions=sessions, dates=dates, files=files,
                            recording_length=rec_len, attrs=attrs, two_bottle=two_bottle,
-                           fluid_names=fluid_names)
+                           fluid_names=fluid_names, has_volumes=has_volumes)
 
 
 def list_combined_files(base_dir: str) -> list[str]:
@@ -548,12 +622,15 @@ def detection_summary(res: CombinedResults, fluid: int | None = None) -> dict:
 
 def pooled_metrics(res: CombinedResults, exclude: set | frozenset = frozenset(),
                    fluid: int | None = None) -> dict:
-    """ILIs, licks per bout and bout durations pooled across animals (controls excluded)."""
-    acc = {'ILIs': [], 'bout_lick_counts': [], 'bout_durations': []}
+    """ILIs, licks per bout, bout durations and lick durations pooled across animals
+    (controls excluded). Lick durations keep only measurable (finite) licks."""
+    acc = {'ILIs': [], 'bout_lick_counts': [], 'bout_durations': [], 'lick_durations': []}
     for _a, _s, _f, g in _iter_session_groups(res, res.animal_ids, exclude, fluid):
-        for key in acc:
+        for key in ('ILIs', 'bout_lick_counts', 'bout_durations'):
             if key in g:
                 acc[key].append(g[key][()])
+        d = _lick_durations(g)
+        acc['lick_durations'].append(d[np.isfinite(d)])
     return {k: (np.concatenate(v) if v else np.array([])) for k, v in acc.items()}
 
 
@@ -569,7 +646,48 @@ def metric_summary(m: dict) -> dict:
         'mean_bout_duration': _f(np.mean, m['bout_durations']),
         'median_bout_duration': _f(np.median, m['bout_durations']),
         'n_ilis': len(m['ILIs']), 'n_bouts': len(m['bout_durations']),
+        'median_lick_duration_ms': _f(np.median, m.get('lick_durations', [])) * 1000,
+        'n_lick_durations': len(m.get('lick_durations', [])),
     }
+
+
+def lick_events(res: CombinedResults, exclude: set | frozenset = frozenset(),
+                fluid: int | None = None) -> pd.DataFrame:
+    """One row per detected lick (controls excluded): its start and end time.
+
+    start_s / end_s are the half-depth crossings of the lick's dip (see
+    data_analysis.compute_lick_durations), in seconds from the session's used
+    start, the same clock as lick_times. They replace a fixed offset: the detected
+    lick time (detected_s) is the dip's deepest sample, which comes after the dip
+    has begun, and start_lead_ms is how much earlier the measured start is.
+    duration_valid is False where the duration was rejected (sampling gap inside
+    the dip, or longer than 1/6 s); start/end are still the best estimate there,
+    and are NaN only for a dip with no measurable depth.
+    """
+    cols = ['animal_id', 'session', 'date', 'fluid', 'lick_number', 'detected_s', 'start_s',
+            'end_s', 'duration_ms', 'start_lead_ms', 'depth_counts', 'duration_valid']
+    frames = []
+    for animal_id, session, f, g in _iter_session_groups(res, res.animal_ids, exclude, fluid):
+        if 'lick_indices' not in g or g['lick_indices'].shape[0] == 0:
+            continue
+        times = g['lick_times'][()]
+        lm = _lick_measures(g)
+        start, end = lm['lick_onsets'], lm['lick_offsets']
+        durs = lm['lick_durations']
+        frames.append(pd.DataFrame({
+            'animal_id': animal_id, 'session': session,
+            'date': res.dates[session] if session < len(res.dates) else str(session),
+            'fluid': f, 'lick_number': np.arange(1, len(times) + 1),
+            'detected_s': times, 'start_s': start, 'end_s': end,
+            'duration_ms': (end - start) * 1000, 'start_lead_ms': (times - start) * 1000,
+            'depth_counts': lm['lick_depths'], 'duration_valid': np.isfinite(durs),
+        }))
+    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)
+    df = df[cols].sort_values(['animal_id', 'session', 'fluid', 'detected_s'],
+                              kind='stable').reset_index(drop=True)
+    if not res.two_bottle:
+        df = df.drop(columns=['fluid'])
+    return df
 
 
 def bin_edges_for(length_s: float, bin_s: float) -> np.ndarray:
@@ -626,14 +744,20 @@ def control_summary(res: CombinedResults) -> pd.DataFrame:
     return out.sort_values(keys).reset_index(drop=True)
 
 
-def mad_based_outliers(r, thresh=3.5):
-    """Flag points where |r - median(r)| > thresh * (1.4826 * MAD)."""
+def mad_scores(r):
+    """Signed robust z-scores (r - median(r)) / (1.4826 * MAD); 0 everywhere if MAD == 0.
+    Positive = more volume than the fit predicts for that lick count."""
     r = np.asarray(r, dtype=float)
     med = np.median(r)
     mad = np.median(np.abs(r - med))
     if mad == 0:
-        return np.zeros_like(r, dtype=bool)
-    return np.abs(r - med) > thresh * 1.4826 * mad
+        return np.zeros_like(r)
+    return (r - med) / (1.4826 * mad)
+
+
+def mad_based_outliers(r, thresh=3.5):
+    """Flag points where |r - median(r)| > thresh * (1.4826 * MAD)."""
+    return np.abs(mad_scores(r)) > thresh
 
 
 def correlation_data(res: CombinedResults, fluid: int | None = None) -> pd.DataFrame:
@@ -650,7 +774,7 @@ def correlation_analysis(res: CombinedResults, mad_thresh: float = 3.5,
     df = correlation_data(res, fluid)
     out = {'data': df, 'ok': len(df) >= 3}
     if not out['ok']:
-        out['outliers'] = df.iloc[0:0].assign(label=[])
+        out['outliers'] = df.iloc[0:0].assign(label=[], mad_score=[])
         return out
     x = df['n_licks'].to_numpy(float)
     y = df['consumed_vol'].to_numpy(float)
@@ -661,6 +785,7 @@ def correlation_analysis(res: CombinedResults, mad_thresh: float = 3.5,
     resid_r = y - rlm.predict(X)
     is_out = mad_based_outliers(resid_r, thresh=mad_thresh)
     outliers = df[is_out].copy()
+    outliers['mad_score'] = mad_scores(resid_r)[is_out]
     outliers['label'] = [f"{a}  —  {d}" + (f"  —  {res.fluid_label(f)}" if f else "")
                          for a, d, f in zip(outliers['animal_id'], outliers['date'],
                                             outliers['fluid'])]
@@ -680,8 +805,11 @@ def refit_excluding(res: CombinedResults, excluded: set, fluid: int | None = Non
     y = df['consumed_vol'].to_numpy(float)[keep]
     out = {'x': x, 'y': y, 'n_excluded': int((~keep).sum()), 'ok': x.size >= 3}
     if out['ok']:
-        mdl = sm.OLS(y, sm.add_constant(x)).fit()
-        out.update(ols=mdl, robust=mdl.get_robustcov_results(cov_type='HC3'))
+        X = sm.add_constant(x)
+        mdl = sm.OLS(y, X).fit()
+        rlm = sm.RLM(y, X, M=sm.robust.norms.HuberT()).fit()
+        out.update(ols=mdl, robust=mdl.get_robustcov_results(cov_type='HC3'),
+                   rlm=rlm, resid_r=y - rlm.predict(X))
     return out
 
 
@@ -708,6 +836,240 @@ def per_animal_fits(res: CombinedResults, min_sessions: int = 3, fluid: int | No
     table = (pd.DataFrame(rows, columns=cols)
              .sort_values('slope_mL_per_lick').reset_index(drop=True))
     return table, fits, skipped
+
+
+# ---------------------------------------------------------------------------
+# Mixed-model regression + R²_GLMM (Nakagawa & Schielzeth 2013, MEE 4:133-142)
+# ---------------------------------------------------------------------------
+# Sessions are not independent: each animal contributes several sessions and
+# every animal shares each session's conditions (rig, time of day, run length).
+# A linear mixed model with crossed random intercepts handles both:
+#     y_ij = X_ij b + a_i + c_j + e_ij,  a_i ~ N(0, s2_a), c_j ~ N(0, s2_c)
+# R² for that model (eqns 26-30, Gaussian so no distribution-specific term):
+#     marginal    R²_m = s2_f / (s2_f + sum(s2_l) + s2_e)
+#     conditional R²_c = (s2_f + sum(s2_l)) / (s2_f + sum(s2_l) + s2_e)
+# with s2_f = var(X b) (eqn 27) over every fixed effect (licks and any
+# categorical covariate). PCV (eqns 31-33) is 1 - s2 / s2_null per component,
+# against the intercept-only model with the same random effects.
+#
+# Optional per-animal random slope on the predictor, uncorrelated with the
+# intercept (lme4: (x || animal)). Its contribution to the R² denominators is
+# Johnson's (2014, MEE 5:944) extension: the animal-level variance averaged over
+# the observations, s2_a + s2_slope * mean(x²).
+MIXED_RANDOM_EFFECTS = {'animal': 'animal_id', 'session': 'session'}
+MIXED_FIXED_COVARIATES = {'date': 'date', 'session': 'session'}
+MIN_RANDOM_LEVELS = 5         # fewer levels -> variance estimate is unreliable
+MIN_SLOPE_OBS_PER_ANIMAL = 3  # a slope per animal needs >= 3 points each
+_XS = '_x_scaled'             # predictor / sd: keeps the slope variance well-scaled
+
+
+def _fit_crossed_lmm(df: pd.DataFrame, formula: str, vc: dict, reml: bool):
+    """Fit `formula` with the variance components `vc` ({name: vc formula}).
+    statsmodels expresses crossed effects as variance components inside a
+    single all-encompassing group (no group-level intercept: re_formula='0').
+    Returns (fit, {name: variance})."""
+    import statsmodels.formula.api as smf
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # convergence/boundary chatter; checked via converged
+        mdl = smf.mixedlm(formula, df, groups=np.ones(len(df)), re_formula="0",
+                          vc_formula=vc)
+        fit = None
+        for method in ('lbfgs', 'powell', 'nm'):
+            try:
+                fit = mdl.fit(reml=reml, method=method)
+            except (np.linalg.LinAlgError, ValueError):
+                continue
+            if fit.converged:
+                break
+    if fit is None:
+        raise RuntimeError("mixed model failed to fit")
+    # vcomp follows the sorted vc_formula keys.
+    return fit, dict(zip(sorted(vc), (float(v) for v in fit.vcomp)))
+
+
+def slope_eligible(df: pd.DataFrame) -> bool:
+    """True when every animal has enough sessions for a per-animal slope."""
+    counts = df.groupby('animal_id').size()
+    return len(counts) >= 2 and int(counts.min()) >= MIN_SLOPE_OBS_PER_ANIMAL
+
+
+def mixed_model_data(res: CombinedResults, *, response: str = 'consumed_vol',
+                     predictor: str = 'n_licks', sessions: Iterable[int] | None = None,
+                     exclude: set | frozenset = frozenset(),
+                     fluid: int | None = None) -> pd.DataFrame:
+    """The rows a mixed model is fitted to (correlation rows minus exclusions)."""
+    df = correlation_data(res, fluid)
+    keep = np.array([(s, a, f) not in exclude
+                     for s, a, f in zip(df['session'], df['animal_id'], df['fluid'])], bool)
+    df = df[keep]
+    if sessions is not None:
+        df = df[df['session'].isin(set(sessions))]
+    df = df.dropna(subset=[response, predictor]).reset_index(drop=True)
+    return df.astype({response: float, predictor: float})
+
+
+def mixed_model_r2(res: CombinedResults, *, response: str = 'consumed_vol',
+                   predictor: str = 'n_licks', random: Iterable[str] = ('animal', 'session'),
+                   fixed: str | None = None, random_slope: bool = False,
+                   sessions: Iterable[int] | None = None,
+                   exclude: set | frozenset = frozenset(), fluid: int | None = None) -> dict:
+    """LMM `response ~ predictor [+ C(fixed)]` with crossed random intercepts and/or
+    an uncorrelated per-animal random slope, plus Nakagawa & Schielzeth
+    (2013) marginal / conditional R², per-component PCV against the intercept-only
+    model, and a likelihood-ratio test of the predictor.
+
+    `fixed` ('date' or 'session') adds that column as a categorical fixed effect; a
+    session random intercept is then dropped if fixed == 'session'. Variance
+    components come from REML fits (as lmer does). The LRT compares ML refits of
+    the model with and without the predictor (the fixed covariate stays in both),
+    since REML likelihoods of models with different fixed effects are not
+    comparable."""
+    from scipy import stats
+    df = mixed_model_data(res, response=response, predictor=predictor, sessions=sessions,
+                          exclude=exclude, fluid=fluid)
+    notes = []
+    random = [r for r in MIXED_RANDOM_EFFECTS if r in set(random)]
+    if fixed == 'session' and 'session' in random:
+        random.remove('session')
+        notes.append("Session is a fixed effect, so its random intercept was dropped.")
+    n_levels = {r: int(df[c].nunique()) for r, c in MIXED_RANDOM_EFFECTS.items()}
+    out = {'data': df, 'n': len(df), 'response': response, 'predictor': predictor,
+           'fixed': fixed, 'random_slope': False, 'notes': notes}
+    if fixed:
+        n_fix = int(df[MIXED_FIXED_COVARIATES[fixed]].nunique())
+        if n_fix < 2:
+            notes.append(f"Fixed effect '{fixed}' has one level in the selected data; omitted.")
+            fixed = None
+        out['fixed'] = fixed
+        out['n_fixed_levels'] = n_fix
+    dropped = [r for r in random if n_levels[r] < 2]
+    if dropped:
+        notes.append("Dropped random effect(s) with < 2 levels: " + ", ".join(dropped) + ".")
+    random = [r for r in random if r not in dropped]
+    if random_slope:
+        # Without an animal intercept this is (0 + x | animal): every animal's line
+        # shares the fixed intercept. Meaningful because x = 0 (no licks) is a real
+        # zero; the predictor is only scaled, never centred.
+        if not slope_eligible(df):
+            notes.append(f"Random slope needs >= {MIN_SLOPE_OBS_PER_ANIMAL} sessions for "
+                         f"every animal; not fitted.")
+        else:
+            out['random_slope'] = True
+    # Grouping levels that carry variance in R² (animal also via a slope alone).
+    levels = random + (['animal'] if out['random_slope'] and 'animal' not in random else [])
+    levels = [r for r in MIXED_RANDOM_EFFECTS if r in levels]
+    out.update(random=random, levels=levels, n_levels={r: n_levels[r] for r in levels},
+               few_levels=[r for r in levels if n_levels[r] < MIN_RANDOM_LEVELS])
+    if len(df) < 5 or not levels:
+        out['ok'] = False
+        out['reason'] = ("Need at least 5 observations and a random effect with 2 or more "
+                         "levels.")
+        return out
+
+    x = df[predictor].to_numpy(float)
+    sx = float(np.std(x, ddof=1)) or 1.0
+    df[_XS] = x / sx
+    vc = {name: f"0 + C({MIXED_RANDOM_EFFECTS[name]})" for name in random}
+    if out['random_slope']:
+        vc['animal_slope'] = f"0 + C(animal_id):{_XS}"
+    cov = f" + C({MIXED_FIXED_COVARIATES[fixed]})" if fixed else ""
+    f_full = f"{response} ~ {_XS}{cov}"
+    f_cov = f"{response} ~ 1{cov}"
+    f_icpt = f"{response} ~ 1"
+
+    fit, vc_fit = _fit_crossed_lmm(df, f_full, vc, reml=True)
+    null, vc0 = _fit_crossed_lmm(df, f_icpt, vc, reml=True)
+    s2_e, s2_e0 = float(fit.scale), float(null.scale)
+
+    # eqn 27: variance of the fixed-effect predictions (all fixed effects); ddof=1
+    # matches var() in the paper's R code.
+    exog = fit.model.exog
+    s2_f = float(np.var(exog @ fit.fe_params.to_numpy(), ddof=1))
+    s2_f_pred = float(np.var(fit.fe_params[_XS] * df[_XS].to_numpy(), ddof=1))
+
+    xs2 = float(np.mean(df[_XS].to_numpy() ** 2))
+
+    def _level_vars(v):
+        """Per-level variance used in the R² denominators (Johnson 2014 for slopes)."""
+        lv = {r: v[r] for r in random}
+        if 'animal_slope' in v:
+            lv['animal'] = v.get('animal', 0.0) + v['animal_slope'] * xs2
+        return lv
+    lv, lv0 = _level_vars(vc_fit), _level_vars(vc0)
+    s2_r = sum(lv.values())
+    total = s2_f + s2_r + s2_e
+    r2_m = s2_f / total
+    r2_c = (s2_f + s2_r) / total
+
+    def _pcv(a, b):
+        return 1 - a / b if b > 0 else float('nan')
+    pcv = {'residual': _pcv(s2_e, s2_e0)}
+    pcv.update({k: _pcv(vc_fit[k], vc0[k]) for k in vc_fit})
+
+    fit_ml, _ = _fit_crossed_lmm(df, f_full, vc, reml=False)
+    null_ml, _ = _fit_crossed_lmm(df, f_cov, vc, reml=False)
+    lr = max(0.0, 2 * (fit_ml.llf - null_ml.llf))
+
+    # Intra-class correlations of the intercept-only model: share of the
+    # response's variance at each level before any fixed effect. Taken from a
+    # random-intercept-only null: with no fixed licks term, a random slope on
+    # licks would absorb the licks effect and inflate the animal share.
+    # Only random intercepts have an ICC (none in a slope-only model).
+    if out['random_slope'] and random:
+        vc_int = {k: v for k, v in vc.items() if k != 'animal_slope'}
+        null_int, lvi = _fit_crossed_lmm(df, f_icpt, vc_int, reml=True)
+        s2_ei = float(null_int.scale)
+    else:
+        lvi, s2_ei = lv0, s2_e0
+    total0 = s2_ei + sum(lvi[r] for r in random)
+    icc = {r: lvi[r] / total0 for r in random}
+
+    ci = fit.conf_int().loc[_XS]
+    # Report variances of slopes per raw predictor unit (mL/lick)².
+    var_random = {k: (v / sx ** 2 if k == 'animal_slope' else v) for k, v in vc_fit.items()}
+    var_random0 = {k: (v / sx ** 2 if k == 'animal_slope' else v) for k, v in vc0.items()}
+    out.update(
+        ok=True, fit=fit, null=null, fit_ml=fit_ml, null_ml=null_ml,
+        intercept=float(fit.fe_params['Intercept']),
+        slope=float(fit.fe_params[_XS]) / sx, slope_se=float(fit.bse_fe[_XS]) / sx,
+        slope_p=float(fit.pvalues[_XS]),
+        slope_ci=(float(ci.iloc[0]) / sx, float(ci.iloc[1]) / sx),
+        fixed_effects={k: float(v) for k, v in fit.fe_params.items() if k != _XS},
+        lrt_stat=lr, lrt_p=float(stats.chi2.sf(lr, 1)),
+        var_fixed=s2_f, var_fixed_predictor=s2_f_pred,
+        var_random=var_random, var_random_null=var_random0,
+        var_level=lv, var_resid=s2_e, var_resid_null=s2_e0,
+        r2_marginal=r2_m, r2_conditional=r2_c, pcv=pcv, icc_null=icc,
+        converged=bool(fit.converged and null.converged),
+        fitted=np.asarray(fit.fittedvalues, float), resid=np.asarray(fit.resid, float),
+    )
+    return out
+
+
+def mixed_model_table(m: dict) -> pd.DataFrame:
+    """Flat one-row-per-quantity summary of a mixed_model_r2 result (for export)."""
+    rows = [('n_observations', m['n']), ('fixed_covariate', m['fixed'] or ''),
+            ('random_slope_animal', m['random_slope']),
+            ('fixed_intercept', m['intercept']), ('fixed_slope', m['slope']),
+            ('slope_SE', m['slope_se']), ('slope_wald_p', m['slope_p']),
+            ('slope_CI95_low', m['slope_ci'][0]), ('slope_CI95_high', m['slope_ci'][1]),
+            ('LRT_chi2_df1', m['lrt_stat']), ('LRT_p', m['lrt_p'])]
+    rows += [(f'fixed_{k}', v) for k, v in m['fixed_effects'].items() if k != 'Intercept']
+    rows += [('var_fixed', m['var_fixed']), ('var_fixed_predictor_only', m['var_fixed_predictor']),
+             ('var_residual', m['var_resid']), ('var_residual_null', m['var_resid_null'])]
+    for r in m['levels']:
+        rows += [(f'n_levels_{r}', m['n_levels'][r])]
+    for k in m['var_random']:
+        rows += [(f'var_{k}', m['var_random'][k]), (f'var_{k}_null', m['var_random_null'][k]),
+                 (f'PCV_{k}', m['pcv'][k])]
+    for r in m['levels']:
+        rows += [(f'var_level_{r}_in_R2', m['var_level'][r])]
+    rows += [(f'ICC_null_{r}', v) for r, v in m['icc_null'].items()]
+    rows += [('PCV_residual', m['pcv']['residual']),
+             ('R2_GLMM_marginal', m['r2_marginal']),
+             ('R2_GLMM_conditional', m['r2_conditional']),
+             ('converged', m['converged'])]
+    return pd.DataFrame(rows, columns=['quantity', 'value'])
 
 
 def correlation_ceiling(res: CombinedResults, step_ml: float = 0.05, fluid: int | None = None):
@@ -1031,6 +1393,10 @@ def export_metrics(m: dict, out_dir: str, suffix: str = "", tag: str = "") -> li
     specs = [("cliqr_ILIs", m['ILIs'] * 1000, 700, "ILI (ms)"),
              ("cliqr_bout_durations", m['bout_durations'], 15, "Bout Duration (s)"),
              ("cliqr_licks_per_bout", m['bout_lick_counts'], 100, "Licks per Bout")]
+    if 'lick_durations' in m:
+        # Cap at the 1/6 s detection limit, same idea as the other caps.
+        specs.append(("cliqr_lick_durations", m['lick_durations'] * 1000, 1000 / 6,
+                      "Lick Duration (ms)"))
     for name, arr, cap, header in specs:
         p = os.path.join(out_dir, f"{name}{tag}{suffix}.csv")
         df = pd.DataFrame(_clip_list(arr, cap))
@@ -1040,6 +1406,13 @@ def export_metrics(m: dict, out_dir: str, suffix: str = "", tag: str = "") -> li
             df.to_csv(p, index=False)
         paths.append(p)
     return paths
+
+
+def export_lick_events(df: pd.DataFrame, out_dir: str, suffix: str = "",
+                       tag: str = "") -> list[str]:
+    p = os.path.join(out_dir, f"cliqr_lick_events{tag}{suffix}.csv")
+    df.to_csv(p, index=False, float_format="%.4f")
+    return [p]
 
 
 def export_cumulative(tc: dict, out_dir: str, suffix: str = "", tag: str = "") -> list[str]:
@@ -1063,6 +1436,12 @@ def export_clean_regression(fit: dict, out_dir: str, tag: str = "") -> list[str]
 def export_per_animal(table: pd.DataFrame, out_dir: str, tag: str = "") -> list[str]:
     p = os.path.join(out_dir, f"per_animal_lick_vs_volume_fits{tag}.csv")
     table.to_csv(p, index=False)
+    return [p]
+
+
+def export_mixed_model(m: dict, out_dir: str, tag: str = "", suffix: str = "") -> list[str]:
+    p = os.path.join(out_dir, f"mixed_model_licks_vs_vol{tag}{suffix}.csv")
+    mixed_model_table(m).to_csv(p, index=False)
     return [p]
 
 
