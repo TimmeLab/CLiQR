@@ -463,3 +463,83 @@ def test_lick_events_two_bottle(combined2):
     only1 = core.lick_events(res, fluid=1)
     assert set(only1['fluid']) == {1}
     assert len(only1) == res.animals.query("fluid == 1")['n_licks'].sum()
+
+
+# ---------------------------------------------------------------------------
+# Trace-only runs (no volumes recorded, e.g. control/test recordings)
+# ---------------------------------------------------------------------------
+def _strip_volumes(src_raws, dst_dir):
+    """Copy raw files into dst_dir with every start/stop volume (and weight) removed."""
+    import shutil
+    os.makedirs(dst_dir, exist_ok=True)
+    out = []
+    for r in src_raws:
+        p = os.path.join(dst_dir, os.path.basename(r))
+        shutil.copy(r, p)
+        with h5py.File(p, "r+") as f:
+            doomed = []
+            f.visititems(lambda n, o: doomed.append(n) if isinstance(o, h5py.Dataset) and (
+                n.rsplit("/", 1)[-1].startswith(("start_vol", "stop_vol"))
+                or n.endswith("/weight")) else None)
+            for n in doomed:
+                del f[n]
+        out.append(p)
+    return out
+
+
+@pytest.mark.parametrize("two_bottle", [False, True])
+def test_trace_only_run(cohort, cohort2, tmp_path, two_bottle):
+    import shutil
+    _, cohort_dir, raws = cohort2 if two_bottle else cohort
+    base = tmp_path / "data"
+    dst = base / "NOVOL"
+    shutil.copytree(cohort_dir, dst, ignore=shutil.ignore_patterns("*.h5", "filtered_*"))
+    novol = _strip_volumes(raws[:2], str(dst))
+    assert all(core.file_has_volumes(r) for r in raws[:2])
+    assert not any(core.file_has_volumes(r) for r in novol)
+
+    # Default: volumes required -> every session skipped, so no silent pass-through.
+    lines = []
+    p0 = core.run_pipeline(novol, str(base), recording_length=HOURS * 3600,
+                           two_bottle=two_bottle, log=lines.append)
+    assert p0 is None or core.load_combined(p0).sessions.empty
+    if p0:
+        os.remove(p0)
+
+    path = core.run_pipeline(novol, str(base), recording_length=HOURS * 3600,
+                             two_bottle=two_bottle, require_volume=False,
+                             require_weight=False, log=lines.append)
+    assert path is not None, "\n".join(lines)
+    res = core.load_combined(path)
+    assert not res.has_volumes
+    assert set(res.animal_ids) == {"T-1", "T-2", "T-3", "T-4"}
+    assert res.sessions['consumed_vol'].isna().all()
+    assert res.sessions['n_licks'].sum() > 0
+    w = core.session_window(res, "T-1", 0, max_points=500, fluid=res.fluids[0])
+    assert len(w['t']) and np.isnan(w['consumed_vol'])
+
+    solara = pytest.importorskip("solara")
+    import analysis_gui as gui
+    gui.two_bottle.set(two_bottle)
+    try:
+        gui.results.set(res)
+        gui.tab.set("Correlation")  # hidden for trace-only results -> falls back to Run
+        solara.render(gui.Page(), handle_error=False)
+        for comp in (gui.SummaryTab, gui.TracesTab):
+            solara.render(comp(res), handle_error=False)
+        solara.render(gui.MetricsBlock(res, frozenset(), "", ""), handle_error=False)
+    finally:
+        gui.two_bottle.set(False)
+        gui.results.set(None)
+        gui.tab.set("Run")
+
+
+def test_trace_only_flag_keeps_volume_results_when_all_files_have_volumes(cohort, tmp_path):
+    import shutil
+    _, cohort_dir, raws = cohort
+    base = tmp_path / "data"
+    shutil.copytree(cohort_dir, base / "COH", ignore=shutil.ignore_patterns("filtered_*"))
+    files = [str(base / "COH" / os.path.basename(r)) for r in raws[:2]]
+    path = core.run_pipeline(files, str(base), recording_length=HOURS * 3600,
+                             require_volume=False, log=lambda *_: None)
+    assert core.load_combined(path).has_volumes

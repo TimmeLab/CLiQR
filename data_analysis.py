@@ -7,10 +7,12 @@
 a recording."""
 
 
+import bisect
 import re
 import h5py
 import numpy as np
 import scipy.signal as scs
+from scipy.signal import find_peaks
 
 from utils.state import SERIAL_NUMBER_SENSOR_MAP
 
@@ -192,10 +194,13 @@ def parse_time_fix(time_fix):
     return overrides
 
 
-def filter_data(raw_h5f, filtered_h5f, sensor_animal_map, logfile, time_fix=None, algorithm='basic_threshold', recording_length=2*60*60, progress=None, require_weight=True):
+def filter_data(raw_h5f, filtered_h5f, sensor_animal_map, logfile, time_fix=None, algorithm='basic_threshold', recording_length=2*60*60, progress=None, require_weight=True,
+                require_volume=True):
     """This organizes the data by animal and handles some common issues relating to
     recording start/stop times, volumes, and weights. Current algorithm choices:
         - basic_threshold
+        - hierarchical (basic scan, combining near-best thresholds)
+        - localized (each dip measured against its own surroundings)
         - hilbert (Hilbert envelope threshold)
         - ml
 
@@ -217,9 +222,14 @@ def filter_data(raw_h5f, filtered_h5f, sensor_animal_map, logfile, time_fix=None
 
     `require_weight=False` keeps animals whose weight was never recorded (their
     weight is saved as NaN) instead of dropping them as missing data.
+
+    `require_volume=False` does the same for volumes (consumed_vol saved as NaN):
+    used for trace-only runs (e.g. control/test recordings with no bottle volumes).
     """
     algorithms = {
         'basic_threshold': basic_algorithm,
+        'hierarchical': hierarchical_algorithm,
+        'localized': localized_algorithm,
         'hilbert': hilbert_algorithm,
         'ml': ml_algorithm,
     }
@@ -273,6 +283,8 @@ def filter_data(raw_h5f, filtered_h5f, sensor_animal_map, logfile, time_fix=None
                                    fluid=fluid)
         if not require_weight and 'weight' not in data and not is_control(animal):
             data['weight'] = np.nan  # kept on purpose; see require_weight
+        if not require_volume and 'consumed_vol' not in data:
+            data['consumed_vol'] = np.nan  # trace-only run; see require_volume
         missing_data = algorithms[algorithm]({animal: data}, filtered_h5f, logfile, **extra)
         del data
         if progress is not None:
@@ -385,113 +397,168 @@ def basic_algorithm(data_by_animal, filtered_h5f, logfile):
     -------
     bool : True if any animal was missing required weight/volume data.
     """
+    return _threshold_scan_algorithm(data_by_animal, filtered_h5f, logfile,
+                                     _select_best_threshold)
+
+
+# Longest a single lick may stay below threshold. Mice lick at roughly 6-10 Hz,
+# so one lick lasts well under 1/6 s (~167 ms); anything longer below threshold
+# is a sustained contact or artifact, not a lick.
+MAX_LICK_TIME = 1. / 6.  # seconds
+
+# A peak must cross a threshold this many levels lower to count as a real lick
+# (see the depth check in _scan_thresholds). The threshold loop MUST start at
+# DEPTH_BACK so that i_thr - DEPTH_BACK is never negative; a negative index
+# would silently wrap to a HIGH threshold, disabling the depth filter and
+# inflating counts (and IndexError on channels with < DEPTH_BACK levels).
+DEPTH_BACK = 20
+
+
+def _scan_thresholds(trace, times, depth_back=DEPTH_BACK, max_lick_time=MAX_LICK_TIME):
+    """Run the candidate-threshold scan shared by basic and hierarchical detection.
+
+    Returns (thresholds, n_peaks, good_spans): for each candidate threshold
+    index i >= depth_back, n_peaks[i] is the number of accepted dips and
+    good_spans[i] = (starts, ends) their inclusive sample spans. Entries below
+    depth_back are NaN / None (never evaluated). See basic_algorithm for the
+    scientific rationale.
+    """
+    # Because the capacitance values are discretized, we can focus only
+    # on the thresholds between the discrete values
+    unique_vals = np.unique(trace)
+    # Get thresholds between each unique capacitance value
+    thresholds = (unique_vals[:-1] + unique_vals[1:]) / 2.0
+
+    n_peaks = np.full((len(thresholds),), np.nan)
+    # Accepted (start, end) sample pairs per threshold. The lick sample
+    # (argmin inside each dip) is only needed for the selected spans, so it is
+    # computed once after the scan instead of for every threshold.
+    good_spans = [None] * len(thresholds)
+    empty = np.array([], dtype=int)
+    # Speed-up for long recordings: the trace is integer counts, so
+    # `trace < thr` is exactly `trace < ceil(thr)`, which can be done in
+    # a narrow integer type (4x less memory traffic than int64-vs-float).
+    work, as_int = _narrow_int_trace(trace)
+
+    for i_thr in range(depth_back, len(thresholds)):
+        thr = thresholds[i_thr]
+        below = work < (int(np.ceil(thr)) if as_int else thr)
+        # Identify peaks below threshold. 1 marks the time bin just before a
+        # peak starts (the last bin that isn't in the peak), -1 marks the time
+        # bin just before a peak ends (the last bin in the peak)
+        peak_trans = np.diff(below.view(np.int8))
+        # Add 1 so we are getting the actual start of the lick, not the time
+        # 1 sample before
+        peak_starts = np.where(peak_trans == 1)[0] + 1
+        peak_ends = np.where(peak_trans == -1)[0]
+
+        # Handle the first and last time point separately
+        if trace[0] < thr:
+            peak_starts = np.r_[0, peak_starts]
+        if trace[-1] < thr:
+            peak_ends = np.r_[peak_ends, len(trace) - 1]
+
+        # If we still have no peaks, skip
+        if peak_starts.size == 0 or peak_ends.size == 0:
+            good_spans[i_thr] = (empty, empty)
+            n_peaks[i_thr] = 0
+            continue
+        if peak_starts.size != peak_ends.size:
+            # Align to the whichever has the shortest count
+            m = min(peak_starts.size, peak_ends.size)
+            peak_starts = peak_starts[:m]
+            peak_ends = peak_ends[:m]
+
+        # Remove peaks that are below threshold for too long (set by max_lick_time)
+        peak_t = times[peak_ends] - times[peak_starts]
+        good_peaks = np.where(peak_t < max_lick_time)[0]
+        # Check if we have any good peaks to start with, if not just move on
+        if good_peaks.size == 0:
+            good_spans[i_thr] = (empty, empty)
+            n_peaks[i_thr] = 0
+            continue
+
+        # Only look at peaks that are at least depth_back thresholds deep
+        # MATLAB checks cap(start:end) < thresholds(iThresh-N) (inclusive end)
+        # i.e. keep a peak iff ANY sample in trace[start:end+1] is below
+        # depth_thr, i.e. iff the span's minimum is below it. Vectorized
+        # (see _span_min); this replaces a per-peak Python loop with
+        # np.delete (O(peaks^2) per threshold) that made 24 h recordings
+        # crawl. Results are identical (tests/test_basic_algorithm_parity.py).
+        depth_thr = thresholds[i_thr - depth_back]
+        ps_good = peak_starts[good_peaks]
+        pe_good = peak_ends[good_peaks]
+        # An inverted (end < start) pair is an empty slice: never deep enough.
+        valid = pe_good >= ps_good
+        deep = np.zeros(ps_good.size, dtype=bool)
+        deep[valid] = _span_min(trace, ps_good[valid], pe_good[valid]) < depth_thr
+        ps_good = ps_good[deep]
+        pe_good = pe_good[deep]
+
+        # Number of total good peaks with this threshold
+        n_peaks[i_thr] = int(ps_good.size)
+        good_spans[i_thr] = (ps_good, pe_good)
+    return thresholds, n_peaks, good_spans
+
+
+def _span_argmins(trace, starts, ends):
+    """Deepest (first minimum) sample of each inclusive span."""
+    return np.array([s + int(np.argmin(trace[s:e + 1]))
+                     for s, e in zip(np.asarray(starts).tolist(), np.asarray(ends).tolist())],
+                    dtype=int)
+
+
+def _select_best_threshold(trace, thresholds, n_peaks, good_spans):
+    """basic_algorithm: keep only the dips of the single threshold with the most
+    licks (first one on ties)."""
+    i_thr = int(np.where(n_peaks == np.nanmax(n_peaks))[0][0])
+    return _span_argmins(trace, *good_spans[i_thr])
+
+
+# hierarchical_algorithm: thresholds whose lick count is within this fraction
+# of the best count are all used (see _select_hierarchical).
+HIERARCHICAL_COUNT_FRACTION = 0.95
+
+
+def _select_hierarchical(trace, thresholds, n_peaks, good_spans,
+                         count_fraction=HIERARCHICAL_COUNT_FRACTION):
+    """hierarchical_algorithm: combine the dips of every near-best threshold.
+
+    Spans below a lower threshold always sit inside a span below a higher one,
+    so the dips form a tree. Walking the eligible thresholds from HIGH to LOW,
+    each dip is taken at the highest threshold where it is already a valid
+    (short + deep) lick; a lower threshold only contributes dips that fall
+    outside every span accepted so far, i.e. it splits spans that were too
+    long (paw contact holding the baseline down) at higher thresholds.
+    """
+    eligible = np.flatnonzero(n_peaks >= count_fraction * np.nanmax(n_peaks))
+    covered = np.zeros(trace.size, dtype=bool)
+    picks = []
+    for i_thr in eligible[::-1]:
+        starts, ends = good_spans[i_thr]
+        new = ~covered[starts]
+        for s, e in zip(starts[new].tolist(), ends[new].tolist()):
+            covered[s:e + 1] = True
+        picks.append(_span_argmins(trace, starts[new], ends[new]))
+    return np.sort(np.concatenate(picks)) if picks else np.array([], dtype=int)
+
+
+def _threshold_scan_algorithm(data_by_animal, filtered_h5f, logfile, select_licks):
+    """Scan thresholds, choose lick samples with `select_licks`, apply the
+    isolated-lick filter and save. Shared by basic and hierarchical detection."""
     for (animal, data) in data_by_animal.items():
         trace = data['cap_data']
         times = data['time_data']
 
-        # Longest a single lick may stay below threshold. Mice lick at roughly
-        # 6-10 Hz, so one lick lasts well under 1/6 s (~167 ms); anything longer
-        # below threshold is a sustained contact or artifact, not a lick.
-        max_lick_time = 1. / 6. # in seconds
-
-        peak_info = {}
-
-        # A peak must cross a threshold this many levels lower to count as a
-        # real lick (see depth check below). The threshold loop MUST start at
-        # depth_back so that i_thr - depth_back is never negative; a negative
-        # index would silently wrap to a HIGH threshold, disabling the depth
-        # filter and inflating counts (and IndexError on channels with <
-        # depth_back levels).
-        depth_back = 20
-
-        # Because the capacitance values are discretized, we can focus only
-        # on the thresholds between the discrete values
-        unique_vals = np.unique(trace)
-        # The scan needs more thresholds than depth_back, otherwise the loop
-        # below never runs. A channel that flat cannot contain a dip deep enough
+        # The scan needs more thresholds than DEPTH_BACK, otherwise the loop
+        # never runs. A channel that flat cannot contain a dip deep enough
         # to be a lick, so it is a ZERO-LICK channel, not a missing one -- we
         # still save it (control cages sit here: no animal means a nearly flat
         # trace, and their evaporation volume has to reach the combined file).
-        if len(unique_vals) - 1 > depth_back:
-            # Get thresholds between each unique capacitance value
-            thresholds = (unique_vals[:-1] + unique_vals[1:]) / 2.0
-
-            n_peaks = np.full((len(thresholds),), np.nan)
-            # Accepted (start, end) sample pairs per threshold. The lick sample
-            # (argmin inside each dip) is only needed for the WINNING threshold,
-            # so it is computed once after the scan instead of for every one.
-            good_spans = [None] * len(thresholds)
-            empty = np.array([], dtype=int)
-            # Speed-up for long recordings: the trace is integer counts, so
-            # `trace < thr` is exactly `trace < ceil(thr)`, which can be done in
-            # a narrow integer type (4x less memory traffic than int64-vs-float).
-            work, as_int = _narrow_int_trace(trace)
-
-            for i_thr in range(depth_back, len(thresholds)):
-                thr = thresholds[i_thr]
-                below = work < (int(np.ceil(thr)) if as_int else thr)
-                # Identify peaks below threshold. 1 marks the time bin just before a
-                # peak starts (the last bin that isn't in the peak), -1 marks the time
-                # bin just before a peak ends (the last bin in the peak)
-                peak_trans = np.diff(below.view(np.int8))
-                # Add 1 so we are getting the actual start of the lick, not the time
-                # 1 sample before
-                peak_starts = np.where(peak_trans == 1)[0] + 1
-                peak_ends = np.where(peak_trans == -1)[0]
-
-                # Handle the first and last time point separately
-                if trace[0] < thr:
-                    peak_starts = np.r_[0, peak_starts]
-                if trace[-1] < thr:
-                    peak_ends = np.r_[peak_ends, len(trace) - 1]
-
-                # If we still have no peaks, skip
-                if peak_starts.size == 0 or peak_ends.size == 0:
-                    good_spans[i_thr] = (empty, empty)
-                    n_peaks[i_thr] = 0
-                    continue
-                if peak_starts.size != peak_ends.size:
-                    # Align to the whichever has the shortest count
-                    m = min(peak_starts.size, peak_ends.size)
-                    peak_starts = peak_starts[:m]
-                    peak_ends = peak_ends[:m]
-
-                # Remove peaks that are below threshold for too long (set by max_lick_time)
-                peak_t = times[peak_ends] - times[peak_starts]
-                good_peaks = np.where(peak_t < max_lick_time)[0]
-                # Check if we have any good peaks to start with, if not just move on
-                if good_peaks.size == 0:
-                    good_spans[i_thr] = (empty, empty)
-                    n_peaks[i_thr] = 0
-                    continue
-
-                # Only look at peaks that are at least depth_back thresholds deep
-                # MATLAB checks cap(start:end) < thresholds(iThresh-N) (inclusive end)
-                # i.e. keep a peak iff ANY sample in trace[start:end+1] is below
-                # depth_thr, i.e. iff the span's minimum is below it. Vectorized
-                # (see _span_min); this replaces a per-peak Python loop with
-                # np.delete (O(peaks^2) per threshold) that made 24 h recordings
-                # crawl. Results are identical (tests/test_basic_algorithm_parity.py).
-                depth_thr = thresholds[i_thr - depth_back]
-                ps_good = peak_starts[good_peaks]
-                pe_good = peak_ends[good_peaks]
-                # An inverted (end < start) pair is an empty slice: never deep enough.
-                valid = pe_good >= ps_good
-                deep = np.zeros(ps_good.size, dtype=bool)
-                deep[valid] = _span_min(trace, ps_good[valid], pe_good[valid]) < depth_thr
-                ps_good = ps_good[deep]
-                pe_good = pe_good[deep]
-
-                # Number of total good peaks with this threshold
-                n_peaks[i_thr] = int(ps_good.size)
-                good_spans[i_thr] = (ps_good, pe_good)
-
-            peak_info[animal] = {
-                    'thr_and_peaks': np.vstack([thresholds, n_peaks]),
-            }
-
-            peaks_row = peak_info[animal]['thr_and_peaks'][1, :]
-            if np.all(np.isnan(peaks_row)):
+        unique_vals = np.unique(trace)
+        if len(unique_vals) - 1 > DEPTH_BACK:
+            thresholds, n_peaks, good_spans = _scan_thresholds(trace, times)
+            if np.all(np.isnan(n_peaks)):
                 # No threshold was ever evaluated -- same zero-lick case as a
                 # too-flat channel above. Save it rather than dropping it.
                 _record_zero_licks(data, animal, logfile,
@@ -500,14 +567,8 @@ def basic_algorithm(data_by_animal, filtered_h5f, logfile):
                 if missing_data:
                     del filtered_h5f[animal]
                 continue
-            max_peaks = np.nanmax(peaks_row)
-            i_thr = int(np.where(peaks_row == max_peaks)[0][0])
 
-            # Lick sample = deepest (first minimum) sample of each accepted dip.
-            ps_best, pe_best = good_spans[i_thr]
-            pb_ = np.array([ps_ + int(np.argmin(trace[ps_:pe_+1]))
-                            for ps_, pe_ in zip(ps_best.tolist(), pe_best.tolist())],
-                           dtype=int)
+            pb_ = select_licks(trace, thresholds, n_peaks, good_spans)
             lick_times_arr = times[pb_]
 
             # Isolated single dips are usually noise, not licking (mice lick in
@@ -537,10 +598,10 @@ def basic_algorithm(data_by_animal, filtered_h5f, logfile):
             data['num_licks'] = int(len(data['lick_times']))
         else:
             # Too few capacitance levels for the threshold scan: a dip cannot be
-            # depth_back levels deep, so there are no licks to find here.
+            # DEPTH_BACK levels deep, so there are no licks to find here.
             _record_zero_licks(data, animal, logfile,
                                f"only {len(unique_vals)} capacitance levels, "
-                               f"need > {depth_back + 1} for the threshold scan")
+                               f"need > {DEPTH_BACK + 1} for the threshold scan")
         print(f"Animal {animal} had {data['num_licks']} licks detected")
         missing_data = save_filtered_data(data, animal, filtered_h5f, logfile)
         if missing_data:
@@ -549,6 +610,136 @@ def basic_algorithm(data_by_animal, filtered_h5f, logfile):
             del filtered_h5f[animal]
             continue
     return False # no missing data
+
+
+def hierarchical_algorithm(data_by_animal, filtered_h5f, logfile):
+    """basic_algorithm's threshold scan, but combining every near-best threshold.
+
+    basic_algorithm keeps the dips of ONE threshold. When a session mixes bouts
+    whose trace returns to baseline between licks (shallow troughs, need a high
+    threshold) with bouts where a paw on the sipper holds the trace down (need a
+    low threshold, else consecutive licks merge into one over-long span), any
+    single threshold drops one kind entirely -- and because the lick-count curve
+    is nearly flat, which kind loses is close to arbitrary. Example: ACG-26-5-3
+    on 2026-11-02 around 21325 s.
+
+    Here every threshold whose count is within HIERARCHICAL_COUNT_FRACTION of
+    the best is used, each dip taken at the highest threshold where it is a
+    valid lick (see _select_hierarchical). Shape rules, depth rule and the
+    isolated-lick filter are unchanged. Same parameters/return as basic_algorithm.
+    """
+    return _threshold_scan_algorithm(data_by_animal, filtered_h5f, logfile,
+                                     _select_hierarchical)
+
+
+# localized_algorithm parameters (see its docstring).
+LOCAL_WINDOW_S = 1.0        # dips measured against the trace within +-0.5 s
+LOCAL_MIN_PROMINENCE = 20   # capacitance counts; like DEPTH_BACK, revisit if CDT/gain change
+LOCAL_MIN_SEPARATION_S = 0.06  # two minima closer than this are one lick
+LOCAL_RUN_GAP_S = 0.5       # licks closer than this belong to the same run
+LOCAL_MIN_RUN = 3           # a run needs at least this many licks
+
+
+def _separate_in_time(peaks, prominences, times, min_sep):
+    """Keep the most prominent peaks, dropping any within `min_sep` seconds of a
+    peak already kept. Done in seconds, not samples: the recorder's sampling
+    is irregular (paired samples, gaps up to ~0.1 s), so a sample-count
+    distance would merge distinct licks across gaps."""
+    t = times[peaks]
+    kept_t = []  # sorted times of kept peaks
+    keep = np.zeros(peaks.size, dtype=bool)
+    for i in np.argsort(-prominences, kind='stable'):
+        k = bisect.bisect_left(kept_t, t[i])
+        if (k < len(kept_t) and kept_t[k] - t[i] < min_sep) or \
+                (k > 0 and t[i] - kept_t[k - 1] < min_sep):
+            continue
+        kept_t.insert(k, t[i])
+        keep[i] = True
+    return peaks[keep]
+
+
+def _in_runs(sorted_times, max_gap, min_run):
+    """Boolean mask: True for licks in a run of >= min_run consecutive licks
+    whose every inter-lick interval is <= max_gap seconds."""
+    if sorted_times.size < min_run:
+        return np.zeros(sorted_times.size, dtype=bool)
+    run_id = np.cumsum(np.r_[True, np.diff(sorted_times) > max_gap])
+    return np.bincount(run_id)[run_id] >= min_run
+
+
+def localized_licks(trace, times, *, window_s=LOCAL_WINDOW_S,
+                    min_prominence=LOCAL_MIN_PROMINENCE, max_lick_time=MAX_LICK_TIME,
+                    min_separation_s=LOCAL_MIN_SEPARATION_S, run_gap_s=LOCAL_RUN_GAP_S,
+                    min_run=LOCAL_MIN_RUN):
+    """Sample indices (time-sorted) of licks found by localized detection."""
+    empty = np.array([], dtype=int)
+    if trace.size < 3:
+        return empty
+    dt = np.median(np.diff(times))
+    if not dt > 0:  # repeated timestamps: fall back to the mean rate
+        span = float(times[-1] - times[0])
+        dt = span / (len(times) - 1) if span > 0 else 1.0 / 150.0
+    fs = 1.0 / dt
+    wlen = max(3, int(round(window_s * fs)) | 1)
+    peaks, props = find_peaks(-np.asarray(trace, dtype=float), prominence=min_prominence,
+                              wlen=wlen, width=0, rel_height=0.5)
+    if peaks.size == 0:
+        return empty
+    # Duration of each dip at half its prominence, in seconds (interpolated
+    # sample positions -> time, so irregular sampling is handled).
+    sample_axis = np.arange(times.size)
+    left = np.interp(props['left_ips'], sample_axis, times)
+    right = np.interp(props['right_ips'], sample_axis, times)
+    short = (right - left) < max_lick_time
+    peaks = _separate_in_time(peaks[short], props['prominences'][short], times,
+                              min_separation_s)
+    peaks = np.sort(peaks)
+    return peaks[_in_runs(times[peaks], run_gap_s, min_run)]
+
+
+def localized_algorithm(data_by_animal, filtered_h5f, logfile):
+    """Detect licks by each dip's depth relative to its own surroundings.
+
+    Scientific idea
+    ---------------
+    basic_algorithm compares every dip to ONE session-wide threshold. When a
+    paw on the sipper holds the trace far below its normal baseline, licks
+    become small dips riding on that lowered level, and no single threshold
+    serves both those and licks from the full baseline (e.g. ACG-26-5 on
+    2026-11-02, where basic missed up to ~60% of licks). Here each dip is
+    instead measured against the trace within +-LOCAL_WINDOW_S/2:
+
+      1. depth: its prominence (rise to the LOWER of the two surrounding
+         highs inside the window) is at least LOCAL_MIN_PROMINENCE counts;
+      2. shape: its width at half that depth is under MAX_LICK_TIME (1/6 s),
+         the same lick-duration rule basic uses;
+      3. one lick, one event: minima within LOCAL_MIN_SEPARATION_S of a more
+         prominent one are dropped (notches inside a single contact);
+      4. rhythm: licks must form runs of >= LOCAL_MIN_RUN with gaps
+         <= LOCAL_RUN_GAP_S. This replaces basic's looser "any neighbor
+         within 1 s" rule; it removes isolated pairs from messy contacts.
+
+    Validated against the ACG-26-3 hand scoring (2026-11-12): false positives
+    outside scored bouts 0.62% (basic 0.81%), misses inside frame-counted
+    bouts 1.50% (basic 1.13%), and on ACG-26-5 2026-11-02 licks per mL become
+    consistent across animals (1007-1364 vs basic's 450-1275).
+
+    Scientific caveat: LOCAL_MIN_PROMINENCE is an absolute count, so like
+    basic's DEPTH_BACK it should be revisited if CDT or gain changes.
+
+    Same parameters/return as basic_algorithm.
+    """
+    for (animal, data) in data_by_animal.items():
+        trace = data['cap_data']
+        times = data['time_data']
+        idx = localized_licks(trace, times)
+        data['lick_indices'] = idx
+        data['lick_times'] = times[idx] if idx.size else np.array([])
+        data['num_licks'] = int(idx.size)
+        print(f"Animal {animal} had {data['num_licks']} licks detected")
+        if save_filtered_data(data, animal, filtered_h5f, logfile):
+            del filtered_h5f[animal]
+    return False  # no missing data
 
 
 def hilbert_algorithm(data_by_animal, filtered_h5f, logfile):
